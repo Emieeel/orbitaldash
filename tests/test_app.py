@@ -84,7 +84,8 @@ def _build_update_payload_from_callback(app, output_key: str, *, overrides_by_id
         f"{inputs_json[0]['id']}.{inputs_json[0]['property']}"] if inputs_json else []
     return {
         "output": output_key,
-        "outputs": outputs_json,
+        # Dash expects a plain dict for single-output callbacks and a list otherwise.
+        "outputs": outputs_json[0] if len(outputs_json) == 1 else outputs_json,
         "inputs": inputs_json,
         "state": state_json,
         "changedPropIds": changed,
@@ -287,7 +288,7 @@ def test_launch_app_verbose_logs_on_callback_update(dash_server_url, caplog):
     caplog.set_level(logging.INFO, logger="orbitaldash.orbitals")
 
     output_key = _callback_output_key(
-        app, ["orbital-plot", "figure", "camera-state"])
+        app, ["frame-bundle"])
     payload = _build_update_payload_from_callback(app, output_key)
 
     status, _headers, body = _http_post_json(
@@ -316,7 +317,7 @@ def test_launch_app_full_ui_layout_and_callback(dash_server_url_full_ui, caplog)
     caplog.set_level(logging.INFO, logger="orbitaldash.orbitals")
 
     output_key = _callback_output_key(
-        app, ["orbital-plot", "figure", "camera-state"])
+        app, ["frame-bundle"])
     # Force a smooth=0 update so we cover that branch too.
     payload = _build_update_payload_from_callback(
         app,
@@ -365,7 +366,7 @@ def test_info_includes_energy_occ_and_active(dash_server_url_full_ui):
     base_url, app = dash_server_url_full_ui
 
     output_key = _callback_output_key(
-        app, ["orbital-plot", "figure", "camera-state"])
+        app, ["frame-bundle"])
     payload = _build_update_payload_from_callback(
         app,
         output_key,
@@ -420,6 +421,9 @@ def test_build_figure_traces_and_isosurfaces():
                         show_labels=False, show_bonds=False)
     # No bonds => 1 atom trace + 2 isosurfaces
     assert len(fig2.data) == 3
+    # Orbitals are sent as triangle meshes, not as volumes.
+    assert [t.type for t in fig2.data[-2:]] == ["mesh3d", "mesh3d"]
+    assert len(fig2.data[-1].i) > 0
 
 
 def test_smooth_field_separable_branches():
@@ -503,7 +507,7 @@ def test_trajectory_auto_mode_builds_hdf5_cache(tmp_path):
     thread.start()
     base_url = f"http://127.0.0.1:{port}"
     try:
-        output_key = _callback_output_key(app, ["orbital-plot", "pes-plot", "camera-state"])
+        output_key = _callback_output_key(app, ["frame-bundle"])
         payload = _build_update_payload_from_callback(
             app,
             output_key,
@@ -560,7 +564,7 @@ def test_rebuild_cache_rebuilds_once_per_launch(tmp_path, monkeypatch):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        output_key = _callback_output_key(app, ["orbital-plot", "pes-plot", "camera-state"])
+        output_key = _callback_output_key(app, ["frame-bundle"])
         for frame_idx in (1, 2):
             payload = _build_update_payload_from_callback(
                 app, output_key, overrides_by_id_prop={("frame-idx", "value"): frame_idx}
@@ -627,41 +631,10 @@ def test_trajectory_homo_lumo_marks_change_with_frame(tmp_path):
         minimal_ui=True,
     )
 
-    server = make_server("127.0.0.1", 0, app.server)
-    port = int(server.server_port)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    base_url = f"http://127.0.0.1:{port}"
-    try:
-        output_key = _callback_output_key(app, ["orbital-idx", "marks"])
-
-        p0 = {
-            "output": output_key,
-            "outputs": {"id": "orbital-idx", "property": "marks"},
-            "inputs": [{"id": "frame-idx", "property": "value", "value": 0}],
-            "state": [],
-            "changedPropIds": ["frame-idx.value"],
-        }
-        s0, _h0, b0 = _http_post_json(f"{base_url}/_dash-update-component", p0)
-        assert s0 == 200
-        r0 = json.loads(b0.decode("utf-8"))
-        m0 = r0.get("response", {}).get("orbital-idx", {}).get("marks", {})
-
-        p1 = {
-            "output": output_key,
-            "outputs": {"id": "orbital-idx", "property": "marks"},
-            "inputs": [{"id": "frame-idx", "property": "value", "value": 1}],
-            "state": [],
-            "changedPropIds": ["frame-idx.value"],
-        }
-        s1, _h1, b1 = _http_post_json(f"{base_url}/_dash-update-component", p1)
-        assert s1 == 200
-        r1 = json.loads(b1.decode("utf-8"))
-        m1 = r1.get("response", {}).get("orbital-idx", {}).get("marks", {})
-    finally:
-        server.shutdown()
-        thread.join(timeout=5.0)
-        server.server_close()
+    # The browser switches between these per-frame marks when the frame changes.
+    store = _find_component_by_id(app.layout, "orbital-marks-store")
+    assert store is not None
+    m0, m1 = (json.loads(json.dumps(m)) for m in store.data)  # JSON keys, as the browser sees them
 
     assert m0.get("0", {}).get("label") == "H"
     assert m0.get("1", {}).get("label") == "L"
@@ -728,3 +701,110 @@ def test_trajectory_pes_uses_user_labels(tmp_path):
     fig_json = json.dumps(figure.to_dict() if figure is not None else {})
     assert "DFT PES" in fig_json
     assert "CASSCF PES" in fig_json
+
+
+def _decode(spec):
+    import base64
+
+    return np.frombuffer(base64.b64decode(spec["bdata"]), dtype=np.dtype(spec["dtype"]))
+
+
+def _post_bundle(app, overrides=None):
+    """Run the server-side bundle callback once and return the decoded bundle."""
+    server = make_server("127.0.0.1", 0, app.server)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        payload = _build_update_payload_from_callback(
+            app, _callback_output_key(app, ["frame-bundle"]), overrides_by_id_prop=overrides)
+        status, _headers, body = _http_post_json(
+            f"http://127.0.0.1:{int(server.server_port)}/_dash-update-component", payload)
+        assert status == 200
+    finally:
+        server.shutdown()
+        thread.join(timeout=5.0)
+        server.server_close()
+    resp = json.loads(body.decode("utf-8"))
+    return json.loads(resp["response"]["frame-bundle"]["data"])
+
+
+def test_bundle_has_meshes_for_every_frame(tmp_path):
+    app = launch_app(trajectory=_make_h2_trajectory(3), mode="precomputed", cache_dir=str(tmp_path),
+                     auto_run=False, minimal_ui=True)
+    bundle = _post_bundle(app, {("orbital-idx", "value"): 0})
+    assert len(bundle["frames"]) == 3 and len(bundle["info"]) == 3
+    assert bundle["info"][2].startswith("Frame 2 |")
+    for frame in bundle["frames"]:
+        assert len(frame["atoms"][0]) == 2 and frame["symbols"] == ["H", "H"]
+        pos = frame["mesh"]["pos"]  # bonding orbital: positive lobe only
+        verts = np.asarray(pos["lo"]) + _decode(pos["v"]).reshape(-1, 3) * np.asarray(pos["scale"])
+        faces = _decode(pos["f"]).reshape(-1, 3)
+        assert len(faces) > 0 and faces.max() < len(verts)
+        assert np.abs(verts).max() < 5.0  # inside the grid box around H2
+        assert _decode(frame["mesh"]["neg"]["f"]).size == 0
+
+
+def test_frame_changes_need_no_server_callback(tmp_path):
+    app = launch_app(trajectory=_make_h2_trajectory(3), mode="lazy", cache_dir=str(tmp_path),
+                     auto_run=False, minimal_ui=True)
+    server_side = [cb for cb in app.callback_map.values() if cb.get("callback") is not None]
+    for cb in server_side:
+        assert "frame-idx" not in json.dumps(cb.get("inputs"), default=str)
+    # The only server callback builds the bundle; everything per frame (and Play) runs in the browser.
+    assert [str(cb.get("output")) for cb in server_side] == ["frame-bundle.data"]
+    clientside = " ".join(str(cb.get("output")) for cb in app._callback_list if cb.get("clientside_function"))
+    for output in ("orbital-plot.figure", "pes-plot.figure", "orbital-idx.marks", "play-frames.children"):
+        assert output in clientside
+    assert "Interval" not in json.dumps(app.layout.to_plotly_json(), default=str)
+
+
+def test_smooth_matches_edge_padded_reference():
+    from orbitaldash.app import _smooth_field_separable
+
+    def reference(V, passes):
+        out = V
+        for _ in range(passes):
+            for ax in range(3):
+                pad = [(0, 0)] * 3
+                pad[ax] = (2, 2)
+                P = np.pad(out, pad, mode="edge")
+                n = out.shape[ax]
+                take = lambda k: np.take(P, np.arange(k, k + n), axis=ax)  # noqa: E731
+                out = (take(0) + 4 * take(1) + 6 * take(2) + 4 * take(3) + take(4)) / 16.0
+        return out
+
+    V = np.random.default_rng(0).normal(size=(6, 7, 8))
+    np.testing.assert_allclose(_smooth_field_separable(V, 2), reference(V, 2), atol=1e-12)
+    stack = _smooth_field_separable(np.stack([V, 2 * V]), 1)  # a stack is smoothed per volume
+    np.testing.assert_allclose(stack[1], reference(2 * V, 1), atol=1e-12)
+
+
+def test_encode_mesh_roundtrip():
+    from orbitaldash.app import _encode_mesh
+
+    rng = np.random.default_rng(1)
+    verts = rng.uniform(-3, 5, size=(500, 3)).astype(np.float32)
+    faces = rng.integers(0, 500, size=(900, 3)).astype(np.int32)
+    enc = _encode_mesh(verts, faces)
+    back = np.asarray(enc["lo"]) + _decode(enc["v"]).reshape(-1, 3) * np.asarray(enc["scale"])
+    assert np.abs(back - verts).max() < 1e-3  # box of 8 A / 65535
+    assert enc["f"]["dtype"] == "<u2"
+    np.testing.assert_array_equal(_decode(enc["f"]).reshape(-1, 3), faces)
+    empty = _encode_mesh(np.zeros((0, 3), np.float32), np.zeros((0, 3), np.int32))
+    assert _decode(empty["v"]).size == 0 and _decode(empty["f"]).size == 0
+
+
+def test_orbitals_missing_from_a_reused_cache_file_are_evaluated(tmp_path):
+    from orbitaldash.orbitals import precompute_trajectory_to_hdf5
+    from orbitaldash.trajectory import standardize_trajectory
+
+    trajectory = _make_h2_trajectory(2)
+    h5_path = tmp_path / "given.h5"
+    # A file holding only orbital 0, reused through precomputed_h5_path.
+    precompute_trajectory_to_hdf5(standardize_trajectory(trajectory), h5_path=h5_path, spacing=0.25,
+                                  n_orbitals=1)
+    app = launch_app(trajectory=trajectory, mode="precomputed", precomputed_h5_path=str(h5_path),
+                     spacing_options=[0.25], auto_run=False, minimal_ui=True)
+    bundle = _post_bundle(app, {("orbital-idx", "value"): 1})
+    # Orbital 1 (antibonding) has both lobes; the stored orbital 0 has only a positive one.
+    assert _decode(bundle["frames"][0]["mesh"]["neg"]["f"]).size > 0

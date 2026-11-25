@@ -244,3 +244,37 @@ def test_prune_trajectory_cache_removes_least_recently_used(tmp_path):
     assert sorted(removed) == sorted([auto[1], auto[2], auto[3], old_partial])
     survivors = [auto[0], auto[4], user_file, explicit_key, new_partial]
     assert sorted(tmp_path.iterdir()) == sorted(survivors)
+
+
+def test_precompute_stores_requested_orbitals_as_float16(tmp_path):
+    import h5py
+
+    from orbitaldash.orbitals import TrajectoryH5Reader
+
+    traj = standardize_trajectory([_frame(0.0), _frame(0.2)])
+    h5_path = tmp_path / "traj.h5"
+    precompute_trajectory_to_hdf5(traj, h5_path=h5_path, spacing=0.35, n_orbitals=1)
+    with h5py.File(h5_path, "r") as h5:
+        dset = h5["frames/0000/values"]
+        assert dset.shape[0] == 1 and dset.dtype == np.float16
+
+    reader = TrajectoryH5Reader(h5_path)
+    try:
+        grid, _origin, _steps, _spacing = reader.grid()
+        vols = reader.orbital(0)  # all frames in one read
+        assert vols.shape == (2, grid.shape[0]) and vols.dtype == np.float32
+        np.testing.assert_allclose(vols[1], load_trajectory_hdf5_values(h5_path, 1, 0), rtol=1e-6)
+        expected = traj.frames[1].custom_eval(grid)[:, 0]
+        np.testing.assert_allclose(vols[1], expected, rtol=2e-3, atol=2e-3 * np.abs(expected).max())
+    finally:
+        reader.close()
+
+
+def test_cache_key_depends_on_storage_settings():
+    from orbitaldash.orbitals import trajectory_cache_settings
+
+    traj = standardize_trajectory([_frame(0.0)])
+    plain = trajectory_cache_key(traj, spacing=0.3)
+    five = trajectory_cache_key(traj, spacing=0.3, extra=trajectory_cache_settings(5))
+    six = trajectory_cache_key(traj, spacing=0.3, extra=trajectory_cache_settings(6))
+    assert len({plain, five, six}) == 3

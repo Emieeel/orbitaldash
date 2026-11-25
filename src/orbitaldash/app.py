@@ -7,34 +7,62 @@ ball-and-stick molecular view.
 Key functions:
     - :func:`build_figure`: Compose molecule and orbital isosurfaces.
     - :func:`launch_app`: Create and run the Dash server.
+
+Rendering pipeline (built for smooth trajectory playback):
+    - The server turns orbital volumes into triangle meshes (:mod:`orbitaldash.mesh`) and
+      sends the meshes of *all* frames for the current settings in one compact bundle
+      (base64 float32/int32) to a ``dcc.Store``.
+    - Clientside (JavaScript) callbacks build the figure for the selected frame from that
+      bundle, move the PES marker and update the orbital marks, so changing or playing
+      frames makes no server request at all.
+    - Volumes and meshes are cached in memory (LRU), and neighbouring orbitals are prefetched.
 """
 
+import base64
+import json
+import threading
+import time
 import numpy as np
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional, Any, Callable
 import logging
 import inspect
 from pathlib import Path
 
+from scipy.ndimage import correlate1d
+
+from .caching import LRUCache
 from .geometry import standardize_geometry, ELEMENT_COLORS, COVALENT_RADII
+from .mesh import isosurface_mesh, taubin_smooth
 from .orbitals import (
-    OrbitalEvaluator,
     OrbitalData,
+    TrajectoryH5Reader,
     evaluate_mo_on_grid_single,
+    make_grid,
     make_global_grid,
     precompute_trajectory_to_hdf5,
-    load_trajectory_hdf5_grid,
-    load_trajectory_hdf5_values,
     prune_trajectory_cache,
     trajectory_cache_key,
+    trajectory_cache_settings,
     trajectory_hdf5_is_complete,
 )
 from .trajectory import standardize_trajectory, frame_reaction_coordinates
 
 import dash
-from dash import dcc, html, Input, Output, State, no_update
+from dash import dcc, html, Input, Output, State
 import plotly.graph_objects as go
 
 logger = logging.getLogger(__name__)
+
+# Orbital surface appearance (shared by the server-side figure and the clientside renderer).
+_ORBITAL_OPACITY = 0.55
+_ORBITAL_LIGHTING = dict(ambient=0.25, diffuse=0.85, specular=0.35, roughness=0.25, fresnel=0.15)
+_ORBITAL_LIGHTPOSITION = dict(x=1.2, y=1.2, z=0.8)
+_POS_COLOR = 'rgb(220, 50, 47)'
+_NEG_COLOR = 'rgb(38, 139, 210)'
+_DEFAULT_EYE = dict(x=0.9, y=0.9, z=0.6)
+# Bond line width factor per bond order: higher orders are thinner so they don't read as a slab.
+_BOND_WIDTH_SCALE = {1: 1.0, 2: 0.65, 3: 0.50}
 
 
 def _running_in_notebook() -> bool:
@@ -51,63 +79,49 @@ def _running_in_notebook() -> bool:
         return False
 
 
-def _molecule_traces(mol, show_labels: bool, show_bonds: bool, debug: bool = False,
-                     atom_scale: float = 1.0, bond_width: int = 6, bond_scale: float = 1.2):
-    """Create Plotly 3D traces for atoms and bonds.
-
-    Bonds are shortened at each end using covalent radii so that sticks meet
-    the spheres naturally. Bonds are added before atoms so they render behind
-    spheres, improving visibility.
-
-    Args:
-        mol: A :class:`~orbitaldash.geometry.Molecule` instance.
-        show_labels: Whether to draw element symbols above atoms.
-        show_bonds: Whether to draw bonds inferred from distances.
-        debug: If True, draw bonds in lime and enforce a minimum width.
-        atom_scale: Multiplier for atom marker sizes.
-        bond_width: Base bond line width (pixels) before zoom scaling.
-
-    Returns:
-        list: Plotly traces for bonds (optional) and atoms.
-    """
-    coords = mol.coords
-    symbols = mol.symbols
-    colors = [ELEMENT_COLORS.get(z, '#BBBBBB') for z in mol.atomic_numbers]
-    # Atom marker sizing (retain prior nonlinear emphasis, slight opacity tweak)
+def _atom_base_sizes(mol) -> list[float]:
+    """Atom marker sizes before the UI atom scale (nonlinear in the covalent radius)."""
     base_sizes = []
     for z in mol.atomic_numbers:
         r = COVALENT_RADII.get(int(z), 0.7)
         scale = (r ** 0.8) * 120 / 1.5
         if z == 8:
             scale *= 1.1
-        base_sizes.append(scale)
+        base_sizes.append(float(scale))
+    return base_sizes
+
+
+def _atom_marker_sizes(base_sizes, atom_scale: float) -> list[float]:
     # Rebase atom scale so that UI value 1.0 corresponds to previous 0.6
-    atom_scale_eff = atom_scale * 0.6
-    sizes = [max(22.0, s * atom_scale_eff) for s in base_sizes]
-    mode = 'markers+text' if show_labels else 'markers'
-    atom_trace = go.Scatter3d(
-        x=coords[:, 0], y=coords[:, 1], z=coords[:, 2],
-        mode=mode,
-        marker=dict(
-            size=sizes,
-            color=colors,
-            opacity=0.97,
-            line=dict(width=1.0, color='rgba(0,0,0,0.6)')
-        ),
-        name='Atoms',
-        text=symbols if show_labels else None,
-        textposition='top center',
-        hovertext=symbols,
-        hoverinfo='text'
-    )
-    bonds = mol.infer_bonds(scale=float(bond_scale),
-                            with_order=True) if show_bonds else []
+    return [max(22.0, s * atom_scale * 0.6) for s in base_sizes]
+
+
+def _bond_line_width(bond_width: int, order: int, debug: bool) -> int:
+    # Map UI bond width so that UI 10 corresponds to previous visual width ~13
+    width_eff = int(round(bond_width * 1.3))
+    if debug:
+        return max(width_eff, 8)
+    return max(2, int(round(width_eff * _BOND_WIDTH_SCALE[order])))
+
+
+def _bond_segments(mol, bond_scale: float = 1.2) -> tuple[dict[int, tuple[list, list, list]], int]:
+    """Line segments for the inferred bonds, grouped by bond order.
+
+    Bonds are shortened at each end using covalent radii so that sticks meet the spheres
+    naturally. Double and triple bonds become parallel lines.
+
+    Returns:
+        (segments, n_bonds): ``segments[order] = (x, y, z)`` lists with ``None`` separating
+        line pieces (Plotly convention), and the number of bonds.
+    """
+    coords = mol.coords
+    bonds = mol.infer_bonds(scale=float(bond_scale), with_order=True)
+    bond_xyz_by_order: dict[int, tuple[list, list, list]] = {
+        1: ([], [], []),
+        2: ([], [], []),
+        3: ([], [], []),
+    }
     if bonds:
-        bond_xyz_by_order: dict[int, tuple[list, list, list]] = {
-            1: ([], [], []),
-            2: ([], [], []),
-            3: ([], [], []),
-        }
         for i, j, order in bonds:
             p1 = coords[i]
             p2 = coords[j]
@@ -181,122 +195,378 @@ def _molecule_traces(mol, show_labels: bool, show_bonds: bool, debug: bool = Fal
                 bx += [a[0], b[0], None]
                 by += [a[1], b[1], None]
                 bz += [a[2], b[2], None]
+    return bond_xyz_by_order, len(bonds)
 
-        # Map UI bond width so that UI 10 corresponds to previous visual width ~13
-        width_eff = int(round(bond_width * 1.3))
-        bond_traces = []
-        # Draw higher-order bonds a bit thinner so they don't read as a solid slab.
-        width_scale = {1: 1.0, 2: 0.65, 3: 0.50}
-        for bo in (3, 2, 1):
-            bx, by, bz = bond_xyz_by_order[bo]
-            if not bx:
-                continue
-            bond_traces.append(
-                go.Scatter3d(
-                    x=bx, y=by, z=bz,
-                    mode='lines',
-                    line=dict(
-                        color=('lime' if debug else 'rgba(70,70,70,0.85)'),
-                        width=(max(
-                            2, int(round(width_eff * width_scale[bo]))) if not debug else max(width_eff, 8))
-                    ),
-                    name='Bonds',
-                    hoverinfo='skip'
-                )
-            )
 
-        # Draw bonds BEFORE atoms so they sit visually behind spheres
-        return bond_traces + [atom_trace]
-    else:
+def _molecule_traces(mol, show_labels: bool, show_bonds: bool, debug: bool = False,
+                     atom_scale: float = 1.0, bond_width: int = 6, bond_scale: float = 1.2):
+    """Create Plotly 3D traces for atoms and bonds.
+
+    Bonds are added before atoms so they render behind spheres, improving visibility.
+
+    Args:
+        mol: A :class:`~orbitaldash.geometry.Molecule` instance.
+        show_labels: Whether to draw element symbols above atoms.
+        show_bonds: Whether to draw bonds inferred from distances.
+        debug: If True, draw bonds in lime and enforce a minimum width.
+        atom_scale: Multiplier for atom marker sizes.
+        bond_width: Base bond line width (pixels) before zoom scaling.
+
+    Returns:
+        list: Plotly traces for bonds (optional) and atoms.
+    """
+    coords = mol.coords
+    symbols = mol.symbols
+    colors = [ELEMENT_COLORS.get(z, '#BBBBBB') for z in mol.atomic_numbers]
+    atom_trace = go.Scatter3d(
+        x=coords[:, 0], y=coords[:, 1], z=coords[:, 2],
+        mode='markers+text' if show_labels else 'markers',
+        marker=dict(
+            size=_atom_marker_sizes(_atom_base_sizes(mol), atom_scale),
+            color=colors,
+            opacity=0.97,
+            line=dict(width=1.0, color='rgba(0,0,0,0.6)')
+        ),
+        name='Atoms',
+        text=symbols if show_labels else None,
+        textposition='top center',
+        hovertext=symbols,
+        hoverinfo='text'
+    )
+    if not show_bonds:
         return [atom_trace]
+    segments, _n = _bond_segments(mol, bond_scale)
+    bond_traces = []
+    for bo in (3, 2, 1):
+        bx, by, bz = segments[bo]
+        if not bx:
+            continue
+        bond_traces.append(go.Scatter3d(
+            x=bx, y=by, z=bz, mode='lines', name='Bonds', hoverinfo='skip',
+            line=dict(color=('lime' if debug else 'rgba(70,70,70,0.85)'),
+                      width=_bond_line_width(bond_width, bo, debug)),
+        ))
+    # Draw bonds BEFORE atoms so they sit visually behind spheres
+    return bond_traces + [atom_trace]
+
+
+def _orbital_meshes(V: np.ndarray, isovalue: float, origin, spacing: float):
+    """Triangle meshes of the negative and positive lobes, as ((verts, faces), (verts, faces)).
+
+    Vertices are lightly smoothed so Plotly's shading shows no facets.
+    """
+    out = []
+    for field in (-V, V):
+        verts, faces = isosurface_mesh(field, float(isovalue), origin, spacing)
+        out.append((taubin_smooth(verts, faces), faces))
+    return out[0], out[1]
+
+
+def _mesh3d_trace(verts: np.ndarray, faces: np.ndarray, color: str, name: str):
+    return go.Mesh3d(
+        x=verts[:, 0], y=verts[:, 1], z=verts[:, 2],
+        i=faces[:, 0], j=faces[:, 1], k=faces[:, 2],
+        color=color, opacity=_ORBITAL_OPACITY, flatshading=False,
+        lighting=_ORBITAL_LIGHTING, lightposition=_ORBITAL_LIGHTPOSITION,
+        hoverinfo='skip', showscale=False, name=name,
+    )
 
 
 def _orbital_isosurface(data, isovalue: float):
     """Create dual-lobe isosurfaces for a single orbital.
+
+    The surfaces are triangulated here (marching tetrahedra), so the figure carries a few
+    thousand vertices instead of the whole volume.
 
     Args:
         data: :class:`~orbitaldash.orbitals.OrbitalData` for one orbital.
         isovalue: Absolute isovalue threshold used for both lobes.
 
     Returns:
-        list: Two Plotly Isosurface traces (negative and positive lobes).
+        list: Two Plotly Mesh3d traces (negative and positive lobes).
     """
-    # reshape values into 3D
-    grid = data.grid
-    vals = data.values
-    nx, ny, nz = data.steps
-    X = grid[:, 0].reshape(nx, ny, nz)
-    Y = grid[:, 1].reshape(nx, ny, nz)
-    Z = grid[:, 2].reshape(nx, ny, nz)
-    V = vals.reshape(nx, ny, nz)
+    V = np.asarray(data.values).reshape(data.steps)
+    (nv, nf), (pv, pf) = _orbital_meshes(V, isovalue, data.origin, data.spacing)
+    return [_mesh3d_trace(nv, nf, _NEG_COLOR, 'Orbital-'), _mesh3d_trace(pv, pf, _POS_COLOR, 'Orbital+')]
 
-    # Render a single isovalue surface per phase.
-    # Using a wide [isomin, isomax] interval + surface_count>1 produces "layered" shells
-    # that can look grainy. Here we keep the interval infinitesimally small.
-    eps = 1e-12
-    lighting = dict(ambient=0.25, diffuse=0.85, specular=0.35,
-                    roughness=0.25, fresnel=0.15)
-    lightpos = dict(x=1.2, y=1.2, z=0.8)
 
-    # Use fixed colors per phase. With surface_count=1 and a very narrow
-    # [isomin, isomax] interval, Plotly’s colorscale mapping can otherwise
-    # wash out into a near-constant grey.
-    red = [[0.0, 'rgb(220, 50, 47)'], [1.0, 'rgb(220, 50, 47)']]
-    blue = [[0.0, 'rgb(38, 139, 210)'], [1.0, 'rgb(38, 139, 210)']]
-
-    surf_pos = go.Isosurface(
-        x=X.flatten(), y=Y.flatten(), z=Z.flatten(), value=V.flatten(),
-        isomin=float(isovalue), isomax=float(isovalue + eps), opacity=0.55,
-        surface_count=1, colorscale=red, showscale=False,
-        caps=dict(x_show=False, y_show=False, z_show=False),
-        lighting=lighting,
-        lightposition=lightpos,
-        name='Orbital+'
-    )
-    surf_neg = go.Isosurface(
-        x=X.flatten(), y=Y.flatten(), z=Z.flatten(), value=V.flatten(),
-        isomin=float(-isovalue - eps), isomax=float(-isovalue), opacity=0.55,
-        surface_count=1, colorscale=blue, showscale=False,
-        caps=dict(x_show=False, y_show=False, z_show=False),
-        lighting=lighting,
-        lightposition=lightpos,
-        name='Orbital-'
-    )
-    return [surf_neg, surf_pos]
+_SMOOTH_KERNEL = np.array([1.0, 4.0, 6.0, 4.0, 1.0]) / 16.0
 
 
 def _smooth_field_separable(V: np.ndarray, passes: int) -> np.ndarray:
     """Fast visual-only smoothing for a 3D scalar field.
 
     Uses a small separable kernel (approx Gaussian, sigma~1 voxel) applied
-    along each axis. This reduces blocky/aliasing artifacts without changing
-    the underlying evaluation grid.
+    along each axis, with edge values repeated at the borders. This reduces
+    blocky/aliasing artifacts without changing the underlying evaluation grid.
 
     Args:
-        V: 3D array (nx, ny, nz)
+        V: 3D array (nx, ny, nz), or a stack (n, nx, ny, nz) smoothed per volume.
         passes: Number of smoothing passes (0 disables)
 
     Returns:
-        Smoothed 3D array.
+        Smoothed array of the same shape.
     """
     p = int(passes)
     if p <= 0:
         return V
     out = V
     for _ in range(p):
-        # axis 0
-        pad = np.pad(out, ((2, 2), (0, 0), (0, 0)), mode='edge')
-        out = (pad[0:-4] + 4 * pad[1:-3] + 6 *
-               pad[2:-2] + 4 * pad[3:-1] + pad[4:]) / 16.0
-        # axis 1
-        pad = np.pad(out, ((0, 0), (2, 2), (0, 0)), mode='edge')
-        out = (pad[:, 0:-4, :] + 4 * pad[:, 1:-3, :] + 6 *
-               pad[:, 2:-2, :] + 4 * pad[:, 3:-1, :] + pad[:, 4:, :]) / 16.0
-        # axis 2
-        pad = np.pad(out, ((0, 0), (0, 0), (2, 2)), mode='edge')
-        out = (pad[:, :, 0:-4] + 4 * pad[:, :, 1:-3] + 6 *
-               pad[:, :, 2:-2] + 4 * pad[:, :, 3:-1] + pad[:, :, 4:]) / 16.0
+        for axis in range(out.ndim - 3, out.ndim):
+            out = correlate1d(out, _SMOOTH_KERNEL.astype(out.dtype, copy=False), axis=axis, mode='nearest')
     return out
+
+
+def _encode_array(a: np.ndarray, dtype: str) -> dict:
+    """Base64 typed-array spec ``{"dtype", "bdata"}``, decoded by the clientside renderer."""
+    return {"dtype": dtype, "bdata": base64.b64encode(np.ascontiguousarray(a, dtype=dtype).tobytes()).decode("ascii")}
+
+
+def _encode_mesh(verts: np.ndarray, faces: np.ndarray) -> dict:
+    """Compact mesh for the browser: vertices quantized to uint16 within the mesh's bounding box
+    (error < 1e-4 of the box, far below the grid spacing), indices as uint16 when they fit."""
+    if len(verts) == 0:
+        lo, scale = np.zeros(3), np.ones(3)
+        q = np.zeros((0, 3), dtype=np.uint16)
+    else:
+        lo = verts.min(axis=0).astype(float)
+        scale = np.maximum(verts.max(axis=0) - lo, 1e-12) / 65535.0
+        q = np.rint((verts - lo) / scale).astype(np.uint16)
+    face_dtype = "<u2" if len(verts) <= 65536 else "<u4"
+    return {"v": _encode_array(q.reshape(-1), "<u2"), "lo": lo.tolist(), "scale": scale.tolist(),
+            "f": _encode_array(faces.reshape(-1), face_dtype)}
+
+
+# Clientside rendering. The renderer installs a few helpers on ``window.__orbitaldash`` the first
+# time it runs: meshes of a new bundle are decoded once into typed arrays, and the playback loop
+# draws frames directly with Plotly (no Dash round trip per frame).
+_PES_SHAPES_JS = """
+function pesShapes(data, shapes, i) {
+    // Shape 0: vertical line at frame i; shape 1 + j: dot on PES series j.
+    const xs = data[0].x;
+    return shapes.map(function (sh, n) {
+        if (n === 0) { return Object.assign({}, sh, {x0: xs[i], x1: xs[i]}); }
+        const y = data[n - 1].y[i];
+        return Object.assign({}, sh, {xanchor: xs[i], yanchor: (y === null ? 0 : y), visible: y !== null});
+    });
+}
+"""
+
+_RENDER_JS_TEMPLATE = """
+function (__ARGS__) {
+    __PRELUDE__
+    const dc = window.dash_clientside;
+    if (!bundleJson || !stat) { return [dc.no_update, dc.no_update]; }
+    const od = window.__orbitaldash || (window.__orbitaldash = {zoom: 1.0});
+    od.stat = stat;
+    if (!od.installed) {
+        __PES_SHAPES__
+        od.pesShapes = pesShapes;
+        od.figure = function (f, zoom) {
+            const frame = od.bundle.frames[f], style = od.bundle.style, st = od.stat, ms = st.mesh;
+            const traces = [];
+            const bondWidth = Math.round(Math.round(style.bond_width * zoom) * 1.3);
+            ['3', '2', '1'].forEach(function (order) {
+                const seg = frame.bonds[order];
+                traces.push({
+                    type: 'scatter3d', mode: 'lines', name: 'Bonds', hoverinfo: 'skip', uid: 'bonds-' + order,
+                    x: seg ? seg[0] : [], y: seg ? seg[1] : [], z: seg ? seg[2] : [],
+                    line: {
+                        color: st.debug ? 'lime' : 'rgba(70,70,70,0.85)',
+                        width: st.debug ? Math.max(bondWidth, 8)
+                            : Math.max(2, Math.round(bondWidth * st.bond_width_scale[order]))
+                    }
+                });
+            });
+            traces.push({
+                type: 'scatter3d', mode: style.show_labels ? 'markers+text' : 'markers', name: 'Atoms',
+                uid: 'atoms', x: frame.atoms[0], y: frame.atoms[1], z: frame.atoms[2],
+                marker: {
+                    size: frame.atom_base.map(function (s) { return Math.max(22, s * style.atom_scale * 0.6 * zoom); }),
+                    color: frame.colors, opacity: 0.97, line: {width: 1.0, color: 'rgba(0,0,0,0.6)'}
+                },
+                text: style.show_labels ? frame.symbols : undefined, textposition: 'top center',
+                hovertext: frame.symbols, hoverinfo: 'text'
+            });
+            od.meshes[f].forEach(function (m, n) {
+                traces.push(Object.assign({
+                    type: 'mesh3d', name: n === 0 ? 'Orbital-' : 'Orbital+', uid: n === 0 ? 'orbital-neg' : 'orbital-pos',
+                    color: n === 0 ? ms.neg_color : ms.pos_color, opacity: ms.opacity,
+                    lighting: ms.lighting, lightposition: ms.lightposition,
+                    flatshading: false, hoverinfo: 'skip', showscale: false
+                }, m));
+            });
+            // Stable uids let Plotly update its WebGL objects instead of rebuilding them.
+            return {data: traces, layout: st.layout};
+        };
+        // Playback draws the 3D view directly at full rate. The PES dot, frame slider and info line
+        // cost about as much again, so they follow at most every 100 ms and exactly on pause.
+        od.drawFrame = function (f) {
+            const zoom = od.zoom || 1.0;
+            od.drawn = {frame: f, json: od.bundleJson, zoom: zoom};
+            const gd = document.querySelector('#orbital-plot .js-plotly-plot');
+            return gd ? window.Plotly.react(gd, od.figure(f, zoom)) : null;
+        };
+        od.syncUi = function (f) {
+            const pes = document.querySelector('#pes-plot .js-plotly-plot');
+            if (pes && pes.data && pes.data.length && pes.layout && pes.layout.shapes) {
+                od.pesFrame = f;
+                window.Plotly.relayout(pes, {shapes: od.pesShapes(pes.data, pes.layout.shapes, f)});
+            }
+            od.sliderFrame = f;
+            od.uiSynced = performance.now();
+            window.dash_clientside.set_props('frame-idx', {value: f});
+        };
+        // Rotating or zooming while frames keep replacing the figure fights the user, so any
+        // interaction with the 3D view pauses playback first (the gesture then works as usual).
+        od.pauseFromView = function () {
+            if (!od.playing) { return; }
+            od.stop();
+            window.dash_clientside.set_props('frame-play-state', {data: false});
+            window.dash_clientside.set_props('play-frames', {children: 'Play'});
+        };
+        od.play = function (ms) {
+            od.speed = ms;
+            if (od.playing) { return; }
+            const view = document.getElementById('orbital-plot');
+            if (view && !view.__orbitaldashGuard) {
+                ['pointerdown', 'wheel', 'touchstart'].forEach(function (type) {
+                    view.addEventListener(type, od.pauseFromView, {capture: true, passive: true});
+                });
+                view.__orbitaldashGuard = true;
+            }
+            od.playing = true;
+            const step = function () {
+                if (!od.playing) { return; }
+                const t0 = performance.now();
+                const f = ((od.drawn ? od.drawn.frame : 0) + 1) % od.bundle.frames.length;
+                let drawing;
+                try { drawing = od.drawFrame(f); } catch (err) { od.playing = false; throw err; }
+                Promise.resolve(drawing).catch(function () {}).then(function () {
+                    if (!od.playing) { return; }
+                    if (performance.now() - (od.uiSynced || 0) > 100) { od.syncUi(f); }
+                    od.timer = setTimeout(step, Math.max(0, od.speed - (performance.now() - t0)));
+                });
+            };
+            requestAnimationFrame(step);
+        };
+        od.stop = function () {
+            od.playing = false;
+            clearTimeout(od.timer);
+            if (od.drawn) { od.syncUi(od.drawn.frame); }
+        };
+        od.installed = true;
+    }
+    if (od.bundleJson !== bundleJson) {
+        // A new bundle (sent as one JSON string): parse and decode its meshes once.
+        const parsed = JSON.parse(bundleJson);
+        const decode = function (spec) {
+            const bin = atob(spec.bdata);
+            const bytes = new Uint8Array(bin.length);
+            for (let n = 0; n < bin.length; n++) { bytes[n] = bin.charCodeAt(n); }
+            return spec.dtype === '<u4' ? new Uint32Array(bytes.buffer) : new Uint16Array(bytes.buffer);
+        };
+        const mesh = function (m) {
+            const q = decode(m.v), f = decode(m.f);
+            const nv = q.length / 3, nf = f.length / 3;
+            const out = {x: new Float32Array(nv), y: new Float32Array(nv), z: new Float32Array(nv),
+                         i: new Int32Array(nf), j: new Int32Array(nf), k: new Int32Array(nf)};
+            for (let n = 0; n < nv; n++) {
+                out.x[n] = m.lo[0] + q[3 * n] * m.scale[0];
+                out.y[n] = m.lo[1] + q[3 * n + 1] * m.scale[1];
+                out.z[n] = m.lo[2] + q[3 * n + 2] * m.scale[2];
+            }
+            for (let n = 0; n < nf; n++) { out.i[n] = f[3 * n]; out.j[n] = f[3 * n + 1]; out.k[n] = f[3 * n + 2]; }
+            return out;
+        };
+        od.meshes = parsed.frames.map(function (fr) { return [mesh(fr.mesh.neg), mesh(fr.mesh.pos)]; });
+        od.bundle = parsed;
+        od.bundleJson = bundleJson;
+    }
+    const bundle = od.bundle;
+    if (!bundle.frames.length) { return [dc.no_update, dc.no_update]; }
+
+    // Atoms and bonds keep their apparent size when zooming.
+    if (relayout) {
+        const cam = relayout['scene.camera'];
+        let e = (cam && cam.eye) || relayout['scene.camera.eye'];
+        if (!e && relayout['scene.camera.eye.x'] !== undefined) {
+            e = {x: relayout['scene.camera.eye.x'], y: relayout['scene.camera.eye.y'],
+                 z: relayout['scene.camera.eye.z']};
+        }
+        if (e && e.x !== undefined) {
+            const norm = Math.hypot(e.x, e.y, e.z);
+            if (norm > 0) { od.zoom = stat.base_eye_norm / norm; }
+        }
+    }
+    const zoom = od.zoom || 1.0;
+    const f = Math.max(0, Math.min(frameIdx || 0, bundle.frames.length - 1));
+    if (od.playing) {
+        // The loop draws; a slider moved by the user makes it continue from there.
+        if (f !== od.sliderFrame && od.drawn) { od.sliderFrame = f; od.drawn.frame = f; }
+        return [dc.no_update, bundle.info[f]];
+    }
+    const d = od.drawn;
+    if (d && d.frame === f && d.json === bundleJson && Math.abs(d.zoom - zoom) < 1e-3) {
+        // Already on screen: drawn by the playback loop, or only the camera moved.
+        return [dc.no_update, bundle.info[f]];
+    }
+    od.drawn = {frame: f, json: bundleJson, zoom: zoom};
+    return [od.figure(f, zoom), bundle.info[f]];
+}
+""".replace("__PES_SHAPES__", _PES_SHAPES_JS)
+
+
+def _render_js(with_frame: bool) -> str:
+    """Renderer source; without a frame slider (single geometry) the frame index is 0."""
+    if with_frame:
+        return _RENDER_JS_TEMPLATE.replace("__ARGS__", "bundleJson, relayout, frameIdx, stat").replace("__PRELUDE__", "")
+    return _RENDER_JS_TEMPLATE.replace("__ARGS__", "bundleJson, relayout, stat").replace("__PRELUDE__", "const frameIdx = 0;")
+
+
+# Moves the PES 'current frame' shapes to the selected frame (unless playback already did).
+_PES_JS = """
+function (frameIdx, fig) {
+    const dc = window.dash_clientside;
+    if (!fig || !fig.data || !fig.data.length || !fig.layout || !fig.layout.shapes) { return dc.no_update; }
+    const i = frameIdx || 0;
+    const od = window.__orbitaldash;
+    if (od && (od.playing || od.pesFrame === i)) { return dc.no_update; }  // playback draws the PES itself
+    if (od) { od.pesFrame = i; }
+    __PES_SHAPES__
+    return Object.assign({}, fig, {layout: Object.assign({}, fig.layout, {shapes: pesShapes(fig.data, fig.layout.shapes, i)})});
+}
+""".replace("__PES_SHAPES__", _PES_SHAPES_JS)
+
+# HOMO/LUMO marks of the orbital slider for the selected frame; skips unchanged marks.
+_MARKS_JS = """
+function (frameIdx, marksPerFrame) {
+    const dc = window.dash_clientside;
+    if (!marksPerFrame || !marksPerFrame.length) { return dc.no_update; }
+    const i = Math.max(0, Math.min(frameIdx || 0, marksPerFrame.length - 1));
+    const st = window.__orbitaldash_marks || (window.__orbitaldash_marks = {});
+    const key = JSON.stringify(marksPerFrame[i]);
+    if (st.last === key) { return dc.no_update; }
+    st.last = key;
+    return marksPerFrame[i];
+}
+"""
+
+# Play/Pause: runs the browser-side playback loop installed by the renderer.
+_PLAY_JS = """
+function (nClicks, speed, playing) {
+    const dc = window.dash_clientside;
+    const od = window.__orbitaldash;
+    const ctx = dc.callback_context;
+    const clicked = ((ctx && ctx.triggered) || []).some(function (t) { return t.prop_id.indexOf('play-frames') === 0; });
+    let isPlaying = clicked ? !playing : !!playing;
+    const ms = Math.max(10, Math.min(60000, Number(speed) || 200));
+    if (!od || !od.play || !od.bundle) { isPlaying = false; }
+    else if (isPlaying) { od.play(ms); }
+    else { od.stop(); }
+    return [isPlaying, isPlaying ? 'Pause' : 'Play'];
+}
+"""
 
 
 def build_figure(mol, orbital_data=None, isovalue=None, show_labels: bool = True, show_bonds: bool = True, debug: bool = False,
@@ -384,7 +654,8 @@ def launch_app(geometry=None, basis: Optional[Any] = None, mo_coeff: Optional[np
                jupyter_mode: str = 'inline',
                minimal_ui: Optional[bool] = None,
                bond_scale: float = 1.2,
-               cache_max_files: Optional[int] = 10):
+               cache_max_files: Optional[int] = 10,
+               memory_cache_mb: int = 1024):
     """Launch a Dash app to explore molecular orbitals interactively.
 
     The app renders a molecule with atom/bond controls and an orbital isosurface
@@ -426,6 +697,8 @@ def launch_app(geometry=None, basis: Optional[Any] = None, mo_coeff: Optional[np
         minimal_ui: If True, use a compact UI suitable for notebook output cells (fewer controls + smaller figure).
             If None (default), this is enabled automatically when jupyter is True.
         bond_scale: Distance cutoff scale for bond inference. Larger values show more/longer bonds.
+        memory_cache_mb: In-memory budget (MB) for orbital volumes kept for fast switching between
+            orbitals, isovalues and smoothing levels. Meshes get an extra eighth of this.
 
     Returns:
         dash.Dash: The configured Dash application instance.
@@ -557,12 +830,8 @@ def launch_app(geometry=None, basis: Optional[Any] = None, mo_coeff: Optional[np
             n_mo_display = min(70, n_mo)
     else:
         n_mo_display = n_mo
-    # If custom_eval is provided, OrbitalEvaluator will use it and not require PySCF.
-    evaluator = None
-    if not trajectory_mode:
-        assert mo_coeff is not None
-        evaluator = OrbitalEvaluator(
-            mol, basis, mo_coeff, custom_eval=custom_eval, verbose=bool(verbose))
+    # Cache files store only the orbitals the UI can show; that count is part of the key.
+    cache_settings = trajectory_cache_settings(n_mo_display)
 
     def _spacing_tag(spacing: float) -> str:
         return f"{float(spacing):.3f}".replace('.', 'p')
@@ -581,84 +850,226 @@ def launch_app(geometry=None, basis: Optional[Any] = None, mo_coeff: Optional[np
                 key = str(cache_key)
             else:
                 assert traj is not None
-                key = trajectory_cache_key(traj, spacing=float(spacing), padding=3.0)
+                key = trajectory_cache_key(traj, spacing=float(spacing), padding=3.0, extra=cache_settings)
             return str(p / f"trajectory_{key}_s{sp_tag}.h5")
         base_dir = Path(cache_dir or ".orbitaldash_cache")
         if cache_key:
             key = str(cache_key)
         else:
             assert traj is not None
-            key = trajectory_cache_key(traj, spacing=float(spacing), padding=3.0)
+            key = trajectory_cache_key(traj, spacing=float(spacing), padding=3.0, extra=cache_settings)
         return str(base_dir / f"trajectory_{key}_s{sp_tag}.h5")
 
     # These caches are per launch, so rebuild_cache only needs to force the first build per spacing.
-    _traj_grid_cache: dict[float, tuple[np.ndarray, np.ndarray, tuple[int, int, int], float]] = {}
-    _traj_vals_cache: dict[tuple[float, int, int], np.ndarray] = {}
+    _grid_cache: dict[float, tuple[np.ndarray, np.ndarray, tuple[int, int, int], float]] = {}
     _traj_h5_by_spacing: dict[float, str] = {}
+    _readers: dict[str, TrajectoryH5Reader] = {}
+    _h5_lock = threading.RLock()  # callbacks and the prefetch thread may build/open caches concurrently
+    use_h5 = trajectory_mode and mode in {'auto', 'precomputed'}
+    # A single geometry is handled as a one-frame trajectory evaluated on demand.
+    if trajectory_mode:
+        eval_frames: list[Any] = frames
+        eval_molecules = frame_molecules
+    else:
+        from types import SimpleNamespace
+        eval_frames = [SimpleNamespace(mo_coeff=mo_coeff, basis=basis, custom_eval=custom_eval)]
+        eval_molecules = [mol]
+    n_frames = len(eval_molecules)
+    volume_cache = LRUCache(int(memory_cache_mb) * 1024 ** 2)
+    mesh_cache = LRUCache(max(16, int(memory_cache_mb) // 8) * 1024 ** 2)
 
     def _ensure_h5(spacing: float) -> str:
-        known = _traj_h5_by_spacing.get(float(spacing))
-        if known is not None and Path(known).exists():  # may be pruned by another session
-            return known
-        assert traj is not None
-        path = _build_precomputed_path(spacing)
-        complete = trajectory_hdf5_is_complete(path, n_frames=len(traj.frames))
-        needs_build = rebuild_cache or not complete
-        if needs_build:
-            precompute_trajectory_to_hdf5(
-                traj,
-                h5_path=path,
-                spacing=float(spacing),
-                padding=3.0,
-                verbose=bool(verbose),
-            )
-        else:
-            try:
-                Path(path).touch()  # mark as recently used for prune_trajectory_cache
-            except OSError:  # read-only cache file
-                pass
-        _traj_h5_by_spacing[float(spacing)] = path
-        if needs_build and cache_max_files is not None:
-            removed = prune_trajectory_cache(Path(path).parent, max_files=int(cache_max_files),
-                                             keep=tuple(_traj_h5_by_spacing.values()))
-            if removed:
-                logger.info("Removed %d old trajectory cache file(s)", len(removed))
-        return path
-
-    def _trajectory_grid(spacing: float):
-        sp = float(spacing)
-        if sp in _traj_grid_cache:
-            return _traj_grid_cache[sp]
-        if mode in {'auto', 'precomputed'}:
-            h5_path = _ensure_h5(sp)
-            out = load_trajectory_hdf5_grid(h5_path)
-        else:
-            assert frame_molecules
-            out = make_global_grid(frame_molecules, padding=3.0, spacing=sp)
-        _traj_grid_cache[sp] = out
-        return out
-
-    def _trajectory_values(frame_idx: int, orbital_idx: int, spacing: float) -> np.ndarray:
-        sp = float(spacing)
-        key = (sp, int(frame_idx), int(orbital_idx))
-        if key in _traj_vals_cache:
-            return _traj_vals_cache[key]
-
-        if mode in {'auto', 'precomputed'}:
-            h5_path = _ensure_h5(sp)
-            vals = load_trajectory_hdf5_values(h5_path, frame_idx=frame_idx, orbital_idx=orbital_idx)
-        else:
-            grid, _origin, _steps, _ = _trajectory_grid(sp)
-            frame = frames[int(frame_idx)]
-            coeff = np.asarray(frame.mo_coeff)
-            orb_idx = int(max(0, min(orbital_idx, coeff.shape[1] - 1)))
-            if frame.custom_eval is not None:
-                vals = np.asarray(frame.custom_eval(grid)[:, orb_idx], dtype=float)
+        with _h5_lock:
+            known = _traj_h5_by_spacing.get(float(spacing))
+            if known is not None and Path(known).exists():  # may be pruned by another session
+                return known
+            assert traj is not None
+            path = _build_precomputed_path(spacing)
+            complete = trajectory_hdf5_is_complete(path, n_frames=len(traj.frames))
+            needs_build = rebuild_cache or not complete
+            if needs_build:
+                precompute_trajectory_to_hdf5(
+                    traj,
+                    h5_path=path,
+                    spacing=float(spacing),
+                    padding=3.0,
+                    verbose=bool(verbose),
+                    n_orbitals=n_mo_display,
+                )
             else:
-                vals = evaluate_mo_on_grid_single(frame_molecules[int(frame_idx)], frame.basis, coeff[:, orb_idx], grid)
+                try:
+                    Path(path).touch()  # mark as recently used for prune_trajectory_cache
+                except OSError:  # read-only cache file
+                    pass
+            _traj_h5_by_spacing[float(spacing)] = path
+            if needs_build and cache_max_files is not None:
+                removed = prune_trajectory_cache(Path(path).parent, max_files=int(cache_max_files),
+                                                 keep=tuple(_traj_h5_by_spacing.values()))
+                if removed:
+                    logger.info("Removed %d old trajectory cache file(s)", len(removed))
+            return path
 
-        _traj_vals_cache[key] = vals
-        return vals
+    def _reader(spacing: float) -> TrajectoryH5Reader:
+        with _h5_lock:
+            path = _ensure_h5(spacing)
+            reader = _readers.get(path)
+            if reader is None:
+                reader = _readers[path] = TrajectoryH5Reader(path)
+            return reader
+
+    def _grid(spacing: float):
+        sp = float(spacing)
+        with _h5_lock:
+            if sp not in _grid_cache:
+                if use_h5:
+                    _grid_cache[sp] = _reader(sp).grid()
+                elif trajectory_mode:
+                    _grid_cache[sp] = make_global_grid(frame_molecules, padding=3.0, spacing=sp)
+                else:
+                    _grid_cache[sp] = make_grid(mol, padding=3.0, spacing=sp)
+            return _grid_cache[sp]
+
+    def _frame_orbital_values(frame_idx: int, orbital_idx: int, spacing: float, grid: np.ndarray) -> np.ndarray:
+        frame = eval_frames[frame_idx]
+        coeff = np.asarray(frame.mo_coeff)
+        orb = int(max(0, min(orbital_idx, coeff.shape[1] - 1)))
+        if frame.custom_eval is not None:
+            # custom_eval returns all orbitals at once; keep them for the next orbital.
+            all_mos = volume_cache.get_or_compute(
+                ('custom', float(spacing), int(frame_idx)),
+                lambda: np.asarray(frame.custom_eval(grid), dtype=np.float32))
+            return all_mos[:, orb]
+        return evaluate_mo_on_grid_single(
+            eval_molecules[frame_idx], frame.basis, coeff[:, orb], grid).astype(np.float32)
+
+    def _raw_volumes(orbital_idx: int, spacing: float) -> tuple[np.ndarray, np.ndarray]:
+        """One orbital in every frame: values (n_frames, nx, ny, nz) and max |value| per frame."""
+        sp = float(spacing)
+
+        def compute():
+            grid, _origin, steps, _sp = _grid(sp)
+            # A reused file (explicit cache_key or path) may hold fewer orbitals than the UI shows.
+            if use_h5 and orbital_idx < min(_reader(sp).n_orbitals(f) for f in range(n_frames)):
+                vals = _reader(sp).orbital(orbital_idx)
+            else:
+                vals = np.stack([_frame_orbital_values(f, orbital_idx, sp, grid) for f in range(n_frames)])
+            vals = vals.reshape((n_frames,) + tuple(steps))
+            flat = vals.reshape(n_frames, -1)
+            return vals, np.maximum(flat.max(axis=1), -flat.min(axis=1))
+
+        return volume_cache.get_or_compute(('raw', sp, int(orbital_idx)), compute)
+
+    def _volumes(orbital_idx: int, spacing: float, smooth: int) -> tuple[np.ndarray, np.ndarray]:
+        raw, vmax = _raw_volumes(orbital_idx, spacing)
+        if smooth <= 0:
+            return raw, vmax
+        smoothed = volume_cache.get_or_compute(
+            ('smooth', float(spacing), int(orbital_idx), int(smooth)),
+            lambda: _smooth_field_separable(raw, smooth))
+        return smoothed, vmax
+
+    def _frame_meshes(orbital_idx: int, spacing: float, smooth: int, iso_frac: float) -> list[dict]:
+        """Encoded negative/positive lobe meshes of one orbital for every frame."""
+        def compute():
+            vols, vmax = _volumes(orbital_idx, spacing, smooth)
+            _grid_pts, origin, _steps, sp = _grid(spacing)
+            out = []
+            for f in range(n_frames):
+                (nv, nf), (pv, pf) = _orbital_meshes(vols[f], iso_frac * float(vmax[f]), origin, sp)
+                out.append({"neg": _encode_mesh(nv, nf), "pos": _encode_mesh(pv, pf)})
+            return out
+
+        key = ('mesh', float(spacing), int(orbital_idx), int(smooth), round(float(iso_frac), 4))
+        return mesh_cache.get_or_compute(key, compute)
+
+    _mol_parts_cache: dict[tuple[int, bool], dict] = {}
+
+    def _mol_parts(frame_idx: int, show_bonds: bool) -> dict:
+        """Atoms and bond segments of one frame, ready for the clientside renderer."""
+        key = (int(frame_idx), bool(show_bonds))
+        parts = _mol_parts_cache.get(key)
+        if parts is None:
+            m = eval_molecules[frame_idx]
+            segments, n_bonds = _bond_segments(m, bond_scale) if show_bonds else ({}, 0)
+            parts = {
+                "atoms": [m.coords[:, 0].tolist(), m.coords[:, 1].tolist(), m.coords[:, 2].tolist()],
+                "atom_base": _atom_base_sizes(m),
+                "colors": [ELEMENT_COLORS.get(z, '#BBBBBB') for z in m.atomic_numbers],
+                "symbols": list(m.symbols),
+                "bonds": {str(order): [[None if v is None else float(v) for v in axis] for axis in seg]
+                          for order, seg in segments.items() if seg[0]},
+                "n_bonds": int(n_bonds),
+            }
+            _mol_parts_cache[key] = parts
+        return parts
+
+    def _info_text(frame_idx: int, idx: int, vmax: float, spacing: float, smooth: int,
+                   n_points: int, n_bonds: int) -> str:
+        info = (f"Orbital {idx} | max |psi| = {vmax:.3f} | spacing={spacing:.2f} Å | smooth={smooth} | "
+                f"points={n_points} | bonds={n_bonds} | showing 0..{n_mo_display-1} of {n_mo}")
+        if trajectory_mode:
+            info = f"Frame {frame_idx} | " + info
+            frame = frames[frame_idx]
+            if frame.mo_energies is not None and idx < len(frame.mo_energies):
+                info += f" | MO energy = {float(frame.mo_energies[idx]):.6f} a.u."
+            if frame.mo_occ is not None and idx < len(frame.mo_occ):
+                info += f" | occ = {float(frame.mo_occ[idx]):.2f}"
+            for lbl, arr in traj_pes_series.items():
+                v = float(arr[int(frame_idx)])
+                if not np.isnan(v):
+                    info += f" | {lbl} = {v:.6f}"
+        else:
+            if mo_energies is not None:
+                info += f" | energy = {float(np.asarray(mo_energies)[idx]):.6f} a.u."
+            if mo_occ is not None:
+                info += f" | occ = {float(np.asarray(mo_occ)[idx]):.2f}"
+        if idx in active_set:
+            info += " | active"
+        return info
+
+    _prefetch_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='orbitaldash-prefetch')
+
+    def _quiet(fn, *args):
+        try:
+            fn(*args)
+        except Exception:  # a prefetch failure must never break the UI; the request path retries
+            logger.debug("Prefetch failed", exc_info=True)
+
+    def _prefetch(idx: int, spacing: float, smooth: int, iso_frac: float) -> None:
+        """Mesh the neighbouring orbitals in the background, so stepping through orbitals is instant."""
+        if trajectory_mode and not use_h5:
+            return  # evaluating every frame on demand is too heavy to do speculatively
+        for j in (idx + 1, idx - 1):
+            key = ('mesh', float(spacing), j, int(smooth), round(float(iso_frac), 4))
+            if 0 <= j < n_mo_display and key not in mesh_cache:
+                _prefetch_pool.submit(_quiet, _frame_meshes, j, spacing, smooth, iso_frac)
+
+    def _make_bundle(idx, iso_frac, quality_idx, smooth, show_labels, show_bonds, atom_scale, bond_width) -> dict:
+        """Everything the browser needs to draw any frame for the current settings."""
+        t0 = time.perf_counter()
+        spacing = float(quality_values[int(quality_idx or 0)])
+        idx = int(max(0, min(int(idx or 0), n_mo_display - 1)))
+        smooth = int(smooth or 0)
+        iso_frac = float(0.15 if iso_frac is None else iso_frac)
+        meshes = _frame_meshes(idx, spacing, smooth, iso_frac)
+        _raw, vmax = _raw_volumes(idx, spacing)
+        n_points = int(_grid(spacing)[0].shape[0])
+        out_frames, info = [], []
+        for f in range(n_frames):
+            parts = _mol_parts(f, show_bonds)
+            out_frames.append({"mesh": meshes[f], "atoms": parts["atoms"], "atom_base": parts["atom_base"],
+                               "colors": parts["colors"], "symbols": parts["symbols"], "bonds": parts["bonds"]})
+            info.append(_info_text(f, idx, float(vmax[f]), spacing, smooth, n_points, parts["n_bonds"]))
+        if verbose:
+            logger.info("UI update: idx=%d spacing=%.3f smooth=%d iso_frac=%.3f points=%d frames=%d (%.1f ms)",
+                        idx, spacing, smooth, iso_frac, n_points, n_frames, 1e3 * (time.perf_counter() - t0))
+        _prefetch(idx, spacing, smooth, iso_frac)
+        return {
+            "frames": out_frames,
+            "info": info,
+            "style": {"show_labels": bool(show_labels), "atom_scale": float(atom_scale or 1.0),
+                      "bond_width": int(bond_width or 10)},
+        }
 
     # Determine initial orbital index and compute HOMO/LUMO for marks
     # HOMO definition (requested): orbital with HIGHEST energy among those with occupation > 1
@@ -832,11 +1243,17 @@ def launch_app(geometry=None, basis: Optional[Any] = None, mo_coeff: Optional[np
         'z': [float(mins[2]), float(maxs[2])],
     }
 
-    default_camera = dict(eye=dict(x=0.9, y=0.9, z=0.6))
+    default_camera = dict(eye=dict(_DEFAULT_EYE))
 
     show_pes = trajectory_mode and len(traj_pes_series) > 0
 
     def _pes_figure(frame_idx: int):
+        """PES lines, with the current frame marked by layout shapes.
+
+        Shape 0 is a vertical line and shape ``1 + j`` a dot on series ``j``. Moving shapes is
+        a cheap redraw in Plotly (moving marker traces replots the whole graph), which keeps
+        playback fast. Data are plain lists so the clientside callback can index them.
+        """
         if not show_pes:
             return go.Figure()
         any_series = next(iter(traj_pes_series.values()))
@@ -844,15 +1261,22 @@ def launch_app(geometry=None, basis: Optional[Any] = None, mo_coeff: Optional[np
         fig = go.Figure()
         palette = ['#1f77b4', '#ff8f00', '#2e7d32', '#8e24aa', '#6d4c41', '#00897b']
         symbols = ['circle', 'diamond', 'square', 'triangle-up', 'cross', 'x']
+        xs = [float(x) for x in traj_rc]
+        shapes = [dict(type='line', xref='x', yref='paper', x0=xs[i], x1=xs[i], y0=0, y1=1,
+                       line=dict(color='rgba(0,0,0,0.35)', width=1, dash='dot'))]
         for j, (lbl, yvals) in enumerate(traj_pes_series.items()):
             color = palette[j % len(palette)]
             marker_symbol = symbols[j % len(symbols)]
-            fig.add_trace(go.Scatter(x=traj_rc, y=yvals,
-                          mode='lines+markers', name=f'{lbl} PES', line=dict(color=color)))
-            fig.add_trace(go.Scatter(x=[traj_rc[i]], y=[yvals[i]],
-                          mode='markers', marker=dict(size=11, color=color, symbol=marker_symbol), name=f'{lbl} current'))
+            ys = [None if np.isnan(y) else float(y) for y in yvals]
+            fig.add_trace(go.Scatter(x=xs, y=ys, mode='lines+markers', name=f'{lbl} PES',
+                                     line=dict(color=color), marker=dict(symbol=marker_symbol, size=6)))
+            shapes.append(dict(type='circle', xref='x', yref='y', xsizemode='pixel', ysizemode='pixel',
+                               xanchor=xs[i], yanchor=(ys[i] if ys[i] is not None else 0.0),
+                               x0=-6, x1=6, y0=-6, y1=6, fillcolor=color, line=dict(color='white', width=1.5),
+                               visible=ys[i] is not None))
         fig.update_layout(
             template='simple_white',
+            shapes=shapes,
             margin=dict(l=30, r=10, t=20, b=30),
             height=220,
             showlegend=True,
@@ -862,12 +1286,35 @@ def launch_app(geometry=None, basis: Optional[Any] = None, mo_coeff: Optional[np
         )
         return fig
 
+    fig_height = 295 if use_minimal_ui else 620
+    # Constant parts of the 3D view, sent to the browser once.
+    viewer_static = {
+        "layout": build_figure(mol, show_labels=False, show_bonds=False, camera=default_camera,
+                               scene_ranges=scene_ranges, height=fig_height).layout.to_plotly_json(),
+        "base_eye_norm": float(np.sqrt(sum(v * v for v in _DEFAULT_EYE.values()))),
+        "debug": bool(debug),
+        "mesh": {"opacity": _ORBITAL_OPACITY, "lighting": _ORBITAL_LIGHTING,
+                 "lightposition": _ORBITAL_LIGHTPOSITION, "pos_color": _POS_COLOR, "neg_color": _NEG_COLOR},
+        "bond_width_scale": {str(k): v for k, v in _BOND_WIDTH_SCALE.items()},
+    }
+    # HOMO/LUMO/active marks of the orbital slider for each frame (switched clientside).
+    marks_per_frame = []
+    if trajectory_mode:
+        for f in frames:
+            homo_mark, lumo_mark, _ = _compute_homo_lumo(
+                np.asarray(f.mo_occ).reshape(-1), np.asarray(f.mo_energies).reshape(-1), n_mo_display)
+            marks_per_frame.append(_orbital_marks(n_mo_display, homo_mark, lumo_mark))
+    stores = [
+        dcc.Store(id='frame-bundle'),
+        dcc.Store(id='viewer-static', data=viewer_static),
+        (dcc.Store(id='orbital-marks-store', data=marks_per_frame) if trajectory_mode else html.Div()),
+    ]
+
     # Force a light background for notebook embedding.
     # In Jupyter dark mode, the output area can be dark; Dash components may
     # inherit colors in surprising ways. A white page + dark text keeps labels
     # readable regardless of the surrounding theme.
     if use_minimal_ui:
-        fig_height = 295
         fig_width = 560
         responsive_container = {
             'width': '100%',
@@ -878,10 +1325,8 @@ def launch_app(geometry=None, basis: Optional[Any] = None, mo_coeff: Optional[np
         }
         app.layout = html.Div([
             html.H4('Orbital Viewer', style={'margin': '0.25rem 0'}),
-            dcc.Store(id='camera-state',
-                      data={'base_eye_norm': None, 'last_eye_norm': None, 'camera': default_camera}),
+            *stores,
             (dcc.Store(id='frame-play-state', data=False) if trajectory_mode else html.Div()),
-            (dcc.Interval(id='frame-interval', interval=600, n_intervals=0, disabled=True) if trajectory_mode else html.Div()),
             html.Div([
                 html.Label(
                     f'Orbital index (showing 0..{n_mo_display-1} of total {n_mo})'),
@@ -898,10 +1343,10 @@ def launch_app(geometry=None, basis: Optional[Any] = None, mo_coeff: Optional[np
                         dcc.Input(
                             id='frame-speed',
                             type='number',
-                            value=600,
-                            min=50,
+                            value=200,
+                            min=10,
                             max=60000,
-                            step=50,
+                            step=10,
                             debounce=True,
                             style={'width': '78px', 'fontSize': '0.9em'},
                         ),
@@ -956,13 +1401,10 @@ def launch_app(geometry=None, basis: Optional[Any] = None, mo_coeff: Optional[np
             'padding': '0.25rem 0.5rem',
         })
     else:
-        fig_height = 620
         app.layout = html.Div([
             html.H3('Orbital Viewer'),
-            dcc.Store(id='camera-state',
-                      data={'base_eye_norm': None, 'last_eye_norm': None, 'camera': default_camera}),
+            *stores,
             (dcc.Store(id='frame-play-state', data=False) if trajectory_mode else html.Div()),
-            (dcc.Interval(id='frame-interval', interval=600, n_intervals=0, disabled=True) if trajectory_mode else html.Div()),
             html.Div([
                 html.Div([
                     html.Label(
@@ -979,10 +1421,10 @@ def launch_app(geometry=None, basis: Optional[Any] = None, mo_coeff: Optional[np
                             dcc.Input(
                                 id='frame-speed',
                                 type='number',
-                                value=600,
-                                min=50,
+                                value=200,
+                                min=10,
                                 max=60000,
-                                step=50,
+                                step=10,
                                 debounce=True,
                                 style={'width': '78px', 'fontSize': '0.9em'},
                             ),
@@ -1052,308 +1494,64 @@ def launch_app(geometry=None, basis: Optional[Any] = None, mo_coeff: Optional[np
             'padding': '0.25rem 0.5rem',
         })
 
-    def eye_norm(data):
-        if not isinstance(data, dict):
-            return None
-        eye = data.get('scene.camera.eye')
-        if isinstance(eye, dict):
-            x = eye.get('x')
-            y = eye.get('y')
-            z = eye.get('z')
+    # Server: one bundle per change of settings. Frame changes are handled in the browser,
+    # so scrubbing and playback never wait for the server.
+    bundle_inputs = [Input('orbital-idx', 'value'), Input('iso-frac', 'value'), Input('quality', 'value')]
+    if not use_minimal_ui:
+        bundle_inputs += [Input('smooth', 'value'), Input('label-toggle', 'value'),
+                          Input('bond-toggle', 'value'), Input('atom-scale', 'value'),
+                          Input('bond-width', 'value')]
+
+    @app.callback(Output('frame-bundle', 'data'), *bundle_inputs)
+    def update_bundle(idx, iso_frac, quality_idx, *full_ui):  # type: ignore
+        if full_ui:
+            smooth, label_values, bond_values, atom_scale, bond_width = full_ui
+            show_labels = 'labels' in (label_values or [])
+            show_bonds = 'bonds' in (bond_values or [])
         else:
-            x = data.get('scene.camera.eye.x')
-            y = data.get('scene.camera.eye.y')
-            z = data.get('scene.camera.eye.z')
-        if x is None or y is None or z is None:
-            return None
-        try:
-            return float((float(x)**2 + float(y)**2 + float(z)**2) ** 0.5)
-        except (TypeError, ValueError):
-            return None
+            smooth, show_labels, show_bonds, atom_scale, bond_width = 1, True, True, 1.0, 10
+        bundle = _make_bundle(idx, iso_frac, quality_idx, smooth, show_labels, show_bonds, atom_scale, bond_width)
+        # One JSON string: much cheaper for Dash to send than a nested dict, parsed once in the browser.
+        return json.dumps(bundle, separators=(',', ':'))
 
-    def extract_camera(data):
-        if not isinstance(data, dict):
-            return None
-        cam = data.get('scene.camera')
-        if isinstance(cam, dict):
-            return cam
-        has_any = False
-        cam_out = {'eye': {}, 'center': {}, 'up': {}}
-        for key in ['eye', 'center', 'up']:
-            for comp in ['x', 'y', 'z']:
-                v = data.get(f'scene.camera.{key}.{comp}')
-                if v is not None:
-                    has_any = True
-                    cam_out[key][comp] = v
-        return cam_out if has_any else None
-
-    def _update_common(idx, frame_idx, iso_frac, quality_idx, smooth_passes, show_labels, show_bonds, atom_scale, bond_width, relayout, cam_state):
-        spacing = quality_values[quality_idx]
-        frame_idx = int(frame_idx or 0)
-
-        if not trajectory_mode:
-            assert evaluator is not None
-            evaluator.regrid(spacing)
-
-        current_camera = extract_camera(relayout or {})
-        current_eye = eye_norm(relayout or {})
-        base_eye = cam_state.get('base_eye_norm') if isinstance(
-            cam_state, dict) else None
-        if base_eye is None:
-            base_eye = (0.9**2 + 0.9**2 + 0.6**2) ** 0.5
-        zoom_factor = base_eye / \
-            current_eye if (current_eye and current_eye > 0) else 1.0
-
-        if trajectory_mode:
-            grid, origin, steps, spacing_actual = _trajectory_grid(spacing)
-            frame = frames[frame_idx]
-            frame_mo = int(np.asarray(frame.mo_coeff).shape[1])
-            idx_eff = int(max(0, min(int(idx), frame_mo - 1)))
-            vals = _trajectory_values(frame_idx, idx_eff, spacing)
-            data = OrbitalData(grid=grid, values=vals, origin=origin, steps=steps, spacing=spacing_actual)
-            mol_local = frame_molecules[frame_idx]
-        else:
-            idx_eff = int(idx)
-            assert evaluator is not None
-            data = evaluator.orbital_data(idx_eff)
-            mol_local = mol
-
-        nx, ny, nz = data.steps
-        V = data.values.reshape(nx, ny, nz)
-        V_disp = _smooth_field_separable(V, int(smooth_passes or 0))
-        values_disp = V_disp.reshape(-1)
-        iso_val = float(iso_frac) * float(np.max(np.abs(data.values)))
-
-        if verbose:
-            logger.info(
-                "UI update: idx=%d spacing=%.3f smooth=%d iso_frac=%.3f points=%d",
-                int(idx_eff),
-                float(spacing),
-                int(smooth_passes or 0),
-                float(iso_frac),
-                int(data.grid.shape[0]),
-            )
-
-        data_disp = OrbitalData(
-            grid=data.grid,
-            values=values_disp,
-            origin=data.origin,
-            steps=data.steps,
-            spacing=data.spacing,
-        )
-        atom_scale_eff = float(atom_scale) * float(zoom_factor)
-        bond_width_eff = int(round(int(bond_width) * float(zoom_factor)))
-        camera_to_apply = current_camera if current_camera is not None else (
-            cam_state.get('camera') if isinstance(cam_state, dict) else default_camera)
-
-        fig = build_figure(
-            mol_local, data_disp, iso_val, show_labels=show_labels, show_bonds=show_bonds, debug=debug,
-            atom_scale=atom_scale_eff, bond_width=bond_width_eff, bond_scale=bond_scale, camera=camera_to_apply,
-            scene_ranges=scene_ranges, height=fig_height)
-
-        bond_count = len(mol_local.infer_bonds(
-            scale=float(bond_scale))) if show_bonds else 0
-        info = f"Orbital {idx_eff} | max |psi| = {np.max(np.abs(data.values)):.3f} | spacing={spacing:.2f} Å | smooth={int(smooth_passes or 0)} | points={data.grid.shape[0]} | bonds={bond_count} | zoom×={zoom_factor:.2f} | showing 0..{n_mo_display-1} of {n_mo}"
-        if trajectory_mode:
-            info = f"Frame {frame_idx} | " + info
-            frame = frames[frame_idx]
-            if frame.mo_energies is not None and idx_eff < len(frame.mo_energies):
-                info += f" | MO energy = {float(frame.mo_energies[idx_eff]):.6f} a.u."
-            if frame.mo_occ is not None and idx_eff < len(frame.mo_occ):
-                info += f" | occ = {float(frame.mo_occ[idx_eff]):.2f}"
-            for lbl, arr in traj_pes_series.items():
-                v = float(arr[int(frame_idx)])
-                if not np.isnan(v):
-                    info += f" | {lbl} = {v:.6f}"
-        else:
-            if mo_energies is not None:
-                info += f" | energy = {mo_energies[idx_eff]:.6f} a.u."
-            if mo_occ is not None:
-                info += f" | occ = {mo_occ[idx_eff]:.2f}"
-        if idx_eff in active_set:
-            info += " | active"
-        new_cam_state = {
-            'base_eye_norm': base_eye,
-            'last_eye_norm': current_eye or base_eye,
-            'camera': camera_to_apply
-        }
-        if show_pes:
-            return fig, _pes_figure(frame_idx), info, new_cam_state
-        return fig, info, new_cam_state
-
-    if use_minimal_ui:
-        if show_pes:
-            @app.callback(
-                Output('orbital-plot', 'figure'),
-                Output('pes-plot', 'figure'),
-                Output('orbital-info', 'children'),
-                Output('camera-state', 'data'),
-                Input('orbital-idx', 'value'),
-                Input('frame-idx', 'value'),
-                Input('iso-frac', 'value'),
-                Input('quality', 'value'),
-                Input('orbital-plot', 'relayoutData'),
-                Input('camera-state', 'data')
-            )
-            def update_orbital(idx, frame_idx, iso_frac, quality_idx, relayout, cam_state):  # type: ignore
-                return _update_common(
-                    idx=idx,
-                    frame_idx=frame_idx,
-                    iso_frac=iso_frac,
-                    quality_idx=quality_idx,
-                    smooth_passes=1,
-                    show_labels=True,
-                    show_bonds=True,
-                    atom_scale=1.0,
-                    bond_width=10,
-                    relayout=relayout,
-                    cam_state=cam_state,
-                )
-        else:
-            @app.callback(
-                Output('orbital-plot', 'figure'),
-                Output('orbital-info', 'children'),
-                Output('camera-state', 'data'),
-                Input('orbital-idx', 'value'),
-                Input('iso-frac', 'value'),
-                Input('quality', 'value'),
-                Input('orbital-plot', 'relayoutData'),
-                Input('camera-state', 'data')
-            )
-            def update_orbital(idx, iso_frac, quality_idx, relayout, cam_state):  # type: ignore
-                return _update_common(
-                    idx=idx,
-                    frame_idx=0,
-                    iso_frac=iso_frac,
-                    quality_idx=quality_idx,
-                    smooth_passes=1,
-                    show_labels=True,
-                    show_bonds=True,
-                    atom_scale=1.0,
-                    bond_width=10,
-                    relayout=relayout,
-                    cam_state=cam_state,
-                )
-    else:
-        if show_pes:
-            @app.callback(
-                Output('orbital-plot', 'figure'),
-                Output('pes-plot', 'figure'),
-                Output('orbital-info', 'children'),
-                Output('camera-state', 'data'),
-                Input('orbital-idx', 'value'),
-                Input('frame-idx', 'value'),
-                Input('iso-frac', 'value'),
-                Input('quality', 'value'),
-                Input('smooth', 'value'),
-                Input('label-toggle', 'value'),
-                Input('bond-toggle', 'value'),
-                Input('atom-scale', 'value'),
-                Input('bond-width', 'value'),
-                Input('orbital-plot', 'relayoutData'),
-                Input('camera-state', 'data')
-            )
-            def update_orbital(idx, frame_idx, iso_frac, quality_idx, smooth_passes, label_values, bond_values, atom_scale, bond_width, relayout, cam_state):  # type: ignore
-                show_labels = 'labels' in (label_values or [])
-                show_bonds = 'bonds' in (bond_values or [])
-                return _update_common(
-                    idx=idx,
-                    frame_idx=frame_idx,
-                    iso_frac=iso_frac,
-                    quality_idx=quality_idx,
-                    smooth_passes=smooth_passes,
-                    show_labels=show_labels,
-                    show_bonds=show_bonds,
-                    atom_scale=atom_scale,
-                    bond_width=bond_width,
-                    relayout=relayout,
-                    cam_state=cam_state,
-                )
-        else:
-            @app.callback(
-                Output('orbital-plot', 'figure'),
-                Output('orbital-info', 'children'),
-                Output('camera-state', 'data'),
-                Input('orbital-idx', 'value'),
-                Input('iso-frac', 'value'),
-                Input('quality', 'value'),
-                Input('smooth', 'value'),
-                Input('label-toggle', 'value'),
-                Input('bond-toggle', 'value'),
-                Input('atom-scale', 'value'),
-                Input('bond-width', 'value'),
-                Input('orbital-plot', 'relayoutData'),
-                Input('camera-state', 'data')
-            )
-            def update_orbital(idx, iso_frac, quality_idx, smooth_passes, label_values, bond_values, atom_scale, bond_width, relayout, cam_state):  # type: ignore
-                show_labels = 'labels' in (label_values or [])
-                show_bonds = 'bonds' in (bond_values or [])
-                return _update_common(
-                    idx=idx,
-                    frame_idx=0,
-                    iso_frac=iso_frac,
-                    quality_idx=quality_idx,
-                    smooth_passes=smooth_passes,
-                    show_labels=show_labels,
-                    show_bonds=show_bonds,
-                    atom_scale=atom_scale,
-                    bond_width=bond_width,
-                    relayout=relayout,
-                    cam_state=cam_state,
-                )
+    # Browser: draw the selected frame from the bundle; also rescales atoms and bonds on zoom.
+    render_inputs = [Input('frame-bundle', 'data'), Input('orbital-plot', 'relayoutData')]
+    if trajectory_mode:
+        render_inputs.append(Input('frame-idx', 'value'))
+    app.clientside_callback(
+        _render_js(with_frame=trajectory_mode),
+        Output('orbital-plot', 'figure'),
+        Output('orbital-info', 'children'),
+        *render_inputs,
+        State('viewer-static', 'data'),
+    )
 
     if trajectory_mode:
-        @app.callback(
+        if show_pes:
+            app.clientside_callback(
+                _PES_JS,
+                Output('pes-plot', 'figure'),
+                Input('frame-idx', 'value'),
+                State('pes-plot', 'figure'),
+                prevent_initial_call=True,
+            )
+        app.clientside_callback(
+            _MARKS_JS,
             Output('orbital-idx', 'marks'),
             Input('frame-idx', 'value'),
+            State('orbital-marks-store', 'data'),
+            prevent_initial_call=True,
         )
-        def update_orbital_marks(frame_idx):  # type: ignore
-            i = int(max(0, min(int(frame_idx or 0), len(frames) - 1)))
-            frame = frames[i]
-            occ = np.asarray(frame.mo_occ).reshape(-1)
-            en = np.asarray(frame.mo_energies).reshape(-1)
-            homo_mark, lumo_mark, _ = _compute_homo_lumo(occ, en, n_mo_display)
-            return _orbital_marks(n_mo_display, homo_mark, lumo_mark)
 
-        @app.callback(
+        app.clientside_callback(
+            _PLAY_JS,
             Output('frame-play-state', 'data'),
             Output('play-frames', 'children'),
-            Output('frame-interval', 'disabled'),
-            Output('frame-interval', 'interval'),
             Input('play-frames', 'n_clicks'),
             Input('frame-speed', 'value'),
             State('frame-play-state', 'data'),
-            State('frame-interval', 'interval'),
             prevent_initial_call=True,
         )
-        def toggle_play(_n_clicks, speed_ms, playing, current_interval):  # type: ignore
-            try:
-                interval_ms = int(float(speed_ms)) if speed_ms is not None else int(current_interval or 600)
-            except (TypeError, ValueError):
-                interval_ms = int(current_interval or 600)
-            # Guard rails for manual input.
-            interval_ms = max(50, min(60000, interval_ms))
-            triggered = getattr(dash, 'ctx', None)
-            triggered_id = getattr(triggered, 'triggered_id', None) if triggered is not None else None
-            if triggered_id == 'play-frames':
-                is_playing = not bool(playing)
-            else:
-                is_playing = bool(playing)
-            return is_playing, ('Pause' if is_playing else 'Play'), (not is_playing), interval_ms
-
-        @app.callback(
-            Output('frame-idx', 'value'),
-            Input('frame-interval', 'n_intervals'),
-            State('frame-idx', 'value'),
-            State('frame-play-state', 'data'),
-            prevent_initial_call=True,
-        )
-        def advance_frame(_n_intervals, frame_idx, playing):  # type: ignore
-            if not bool(playing):
-                return no_update
-            max_frame = len(frames) - 1
-            i = int(frame_idx or 0)
-            return 0 if i >= max_frame else i + 1
 
     # Always print a user-friendly URL
     display_host = '127.0.0.1' if str(host) in (

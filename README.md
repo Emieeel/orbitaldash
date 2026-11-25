@@ -135,9 +135,19 @@ launch_app(
 Notes:
 
 - `mode="auto"`/`"precomputed"` uses HDF5 cache files for smoother playback and quality switching.
+  The cache stores only the orbitals the UI can show (`max_orbitals`), as float16.
 - `mode="lazy"` evaluates each requested frame/orbital on demand.
 - If you provide `custom_eval` for a frame, that frame can bypass the PySCF AO evaluation path.
 - Trajectory examples: `examples/h2_dissociation_trajectory.py`, `examples/n2_dissociation_trajectory.py`, and `examples/precompute_h2_trajectory_h5.py`.
+
+### Playback speed
+
+Orbitals are triangulated on the server, and for every change of orbital, isovalue, quality or
+style the browser receives the meshes of all frames at once (about 1 MB for 21 frames). Changing
+frames and playing then run entirely in the browser, so playback reaches about 30 frames per
+second; set the interval (ms) next to the Play button. Interacting with the 3D view pauses playback.
+Recently used orbital volumes stay in memory (`memory_cache_mb`, default 1024), and the
+neighbouring orbitals are prepared in the background, so stepping through orbitals is quick.
 
 ## Data Conventions
 
@@ -152,5 +162,4 @@ Notes:
 - Density and spin-density visualization
 - Multiple isosurface levels
 - Export of cube/mesh
-- Performance improvements (vectorized batch MO evaluation)
 - Accept precomputed evaluator object in `launch_app`

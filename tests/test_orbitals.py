@@ -71,3 +71,25 @@ def test_orbital_data_consistent_under_regrid():
 
     if errors:
         raise errors[0]
+
+
+def test_chunked_mo_evaluation_matches_single_orbital_path():
+    import pytest
+    from pyscf import gto
+
+    from orbitaldash.geometry import standardize_geometry
+    from orbitaldash.orbitals import evaluate_mo_on_grid_single, evaluate_mos_on_grid_chunked, make_grid
+
+    mol = standardize_geometry({"symbols": ["H", "H"], "coords": np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]])})
+    pmol = gto.M(atom="H 0 0 0; H 0 0 0.74", basis="sto-3g", unit="Angstrom", verbose=0)
+    coeff = np.array([[0.55, 1.2], [0.55, -1.2]])
+    grid, _origin, _steps, _spacing = make_grid(mol, spacing=0.4)
+
+    vals = evaluate_mos_on_grid_chunked(mol, pmol, coeff, grid, chunk_points=97)  # uneven chunks
+    assert vals.shape == (grid.shape[0], 2) and vals.dtype == np.float32
+    for k in range(2):
+        np.testing.assert_allclose(vals[:, k], evaluate_mo_on_grid_single(mol, pmol, coeff[:, k], grid),
+                                   rtol=1e-5, atol=1e-6)
+
+    with pytest.raises(ValueError, match="AO/MO shape mismatch"):
+        evaluate_mos_on_grid_chunked(mol, pmol, np.ones((3, 1)), grid)

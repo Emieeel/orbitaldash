@@ -141,15 +141,19 @@ def _orbital_samples(frame: Any, mol: Molecule) -> np.ndarray:
     return evaluate_mos_on_grid(mol, frame.basis, np.asarray(frame.mo_coeff, dtype=float), points)
 
 
-def trajectory_cache_key(trajectory: TrajectoryData, spacing: float, padding: float = 3.0) -> str:
+def trajectory_cache_key(trajectory: TrajectoryData, spacing: float, padding: float = 3.0,
+                         extra: str = "") -> str:
     """Build a cache key for trajectory + grid settings that is stable under numerical noise.
 
     The key covers geometry, MO coefficients, and orbital values sampled near the atoms, so a
     different basis or ``custom_eval`` gives a different key. Pass ``rebuild_cache=True`` (or an
     explicit ``cache_key``) to ``launch_app`` if a change only affects orbitals far from the atoms.
+    ``extra`` is hashed too; use it for storage settings such as the number of stored orbitals.
     """
     h = hashlib.sha256()
     h.update(f"spacing={float(spacing):.6f};padding={float(padding):.6f};frames={len(trajectory.frames)}".encode("utf-8"))
+    if extra:
+        h.update(f";{extra}".encode("utf-8"))
     for frame in trajectory.frames:
         mol = standardize_geometry(frame.geometry)
         h.update(";".join(mol.symbols).encode("utf-8"))
@@ -174,14 +178,32 @@ def _atomic_output_path(path: Path):
         tmp.unlink(missing_ok=True)
 
 
+# Storage format of precomputed trajectory files; bump when the layout or dtype changes.
+TRAJECTORY_CACHE_FORMAT = 2
+# Orbital values are stored as float16: plenty for isosurfaces (isovalues are >= 3 % of the
+# maximum), and half the size and read time of float32.
+TRAJECTORY_CACHE_DTYPE = "f2"
+
+
+def trajectory_cache_settings(n_orbitals: Optional[int]) -> str:
+    """Storage settings that must be part of the cache key (see ``trajectory_cache_key``)."""
+    return f"format={TRAJECTORY_CACHE_FORMAT};dtype={TRAJECTORY_CACHE_DTYPE};n_orbitals={n_orbitals}"
+
+
 def precompute_trajectory_to_hdf5(
     trajectory: TrajectoryData,
     h5_path: Union[str, Path],
     spacing: float,
     padding: float = 3.0,
     verbose: bool = False,
+    n_orbitals: Optional[int] = None,
 ) -> str:
-    """Precompute trajectory orbital volumes on a shared grid and store in HDF5."""
+    """Precompute trajectory orbital volumes on a shared grid and store in HDF5.
+
+    Args:
+        n_orbitals: Store only the first ``n_orbitals`` orbitals of each frame (all if None).
+            The app passes the number of orbitals it can display.
+    """
     try:
         import h5py  # type: ignore
     except ImportError as e:  # pragma: no cover
@@ -191,6 +213,7 @@ def precompute_trajectory_to_hdf5(
     molecules = [standardize_geometry(f.geometry) for f in trajectory.frames]
     grid, origin, steps, _ = make_global_grid(molecules, padding=float(padding), spacing=float(spacing))
     grid32 = grid.astype(np.float32, copy=False)
+    t_start = time.perf_counter()
 
     p = Path(h5_path)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -208,26 +231,24 @@ def precompute_trajectory_to_hdf5(
             grp = g_frames.create_group(f"{i:04d}")
             mo_coeff = np.asarray(frame.mo_coeff)
             n_mo = int(mo_coeff.shape[1])
-            dset = grp.create_dataset(
-                "values",
-                shape=(n_mo, grid32.shape[0]),
-                dtype="f4",
-                chunks=(1, min(grid32.shape[0], 262144)),
-                compression="lzf",
-                shuffle=True,
-            )
+            n_store = n_mo if n_orbitals is None else max(1, min(int(n_orbitals), n_mo))
             if frame.custom_eval is not None:
                 vals = np.asarray(frame.custom_eval(grid), dtype=np.float32)
                 if vals.shape != (grid32.shape[0], n_mo):
                     raise ValueError(
                         f"custom_eval for frame {i} returned {vals.shape}, expected {(grid32.shape[0], n_mo)}"
                     )
-                dset[:, :] = vals.T
+                vals = vals[:, :n_store]
             else:
-                for mo_idx in range(n_mo):
-                    vec = mo_coeff[:, mo_idx]
-                    vals = evaluate_mo_on_grid_single(mol, frame.basis, vec, grid)
-                    dset[mo_idx, :] = np.asarray(vals, dtype=np.float32)
+                # One AO evaluation per grid chunk serves all stored orbitals.
+                vals = evaluate_mos_on_grid_chunked(mol, frame.basis, mo_coeff[:, :n_store], grid)
+            grp.create_dataset(
+                "values",
+                data=np.ascontiguousarray(vals.T).astype(TRAJECTORY_CACHE_DTYPE),
+                chunks=(1, min(grid32.shape[0], 262144)),
+                compression="lzf",
+                shuffle=True,
+            )
 
             if frame.mo_energies is not None:
                 grp.create_dataset("mo_energies", data=np.asarray(frame.mo_energies, dtype=np.float32), dtype="f4")
@@ -240,8 +261,13 @@ def precompute_trajectory_to_hdf5(
             if verbose:
                 logger.info("Precomputed frame %d/%d", i + 1, len(trajectory.frames))
 
-        h5.attrs["n_frames"] = int(len(trajectory.frames))
-        h5.attrs["cache_key"] = trajectory_cache_key(trajectory, spacing=float(spacing), padding=float(padding))
+        h5.attrs["format"] = int(TRAJECTORY_CACHE_FORMAT)
+        h5.attrs["cache_key"] = trajectory_cache_key(
+            trajectory, spacing=float(spacing), padding=float(padding),
+            extra=trajectory_cache_settings(n_orbitals))
+        h5.attrs["n_frames"] = int(len(trajectory.frames))  # written last: marks the file complete
+    logger.info("Trajectory cache built: %d frames, %d grid points (%.1f s)",
+                len(trajectory.frames), grid.shape[0], time.perf_counter() - t_start)
     return h5_path
 
 
@@ -325,6 +351,46 @@ def load_trajectory_hdf5_values(h5_path: Union[str, Path], frame_idx: int, orbit
 
     with h5py.File(str(h5_path), "r") as h5:
         return np.asarray(h5[f"frames/{int(frame_idx):04d}/values"][int(orbital_idx), :], dtype=float)
+
+
+class TrajectoryH5Reader:
+    """Keeps a precomputed trajectory file open and reads one orbital for all frames at once.
+
+    Opening an HDF5 file costs about as much as reading one orbital volume, so the app keeps
+    one reader per cache file instead of reopening it for every frame.
+    """
+
+    def __init__(self, h5_path: Union[str, Path]):
+        import h5py  # type: ignore
+
+        self.path = str(h5_path)
+        self._lock = threading.Lock()
+        self._h5 = h5py.File(self.path, "r")
+        self.n_frames = int(self._h5.attrs["n_frames"])
+        self._datasets = [self._h5[f"frames/{i:04d}/values"] for i in range(self.n_frames)]
+
+    def grid(self) -> Tuple[np.ndarray, np.ndarray, Tuple[int, int, int], float]:
+        with self._lock:
+            g = self._h5["grid"]
+            steps_arr = np.asarray(g["steps"][:], dtype=int)
+            return (np.asarray(g["points"][:], dtype=float), np.asarray(g["origin"][:], dtype=float),
+                    (int(steps_arr[0]), int(steps_arr[1]), int(steps_arr[2])), float(g.attrs["spacing"]))
+
+    def n_orbitals(self, frame_idx: int) -> int:
+        return int(self._datasets[int(frame_idx)].shape[0])
+
+    def orbital(self, orbital_idx: int) -> np.ndarray:
+        """Values of one orbital in every frame, float32 array of shape (n_frames, n_points)."""
+        with self._lock:
+            n_points = int(self._datasets[0].shape[1])
+            out = np.empty((self.n_frames, n_points), dtype=np.float32)
+            for i, dset in enumerate(self._datasets):
+                out[i] = dset[min(int(orbital_idx), dset.shape[0] - 1), :]
+            return out
+
+    def close(self) -> None:
+        with self._lock:
+            self._h5.close()
 
 
 def build_pyscf_mol(mol: Molecule, basis_or_mol: Any) -> Any:
@@ -452,6 +518,42 @@ def evaluate_mo_on_grid_single(mol: Molecule, basis_or_mol: Any, mo_vec: np.ndar
                 ao = pyscf_mol.eval_gto('GTOval', chunk)
         out[start:stop] = ao @ mo_vec
         start = stop
+    return out
+
+
+def evaluate_mos_on_grid_chunked(mol: Molecule, basis_or_mol: Any, mo_coeff: np.ndarray, grid: np.ndarray,
+                                 chunk_points: int = 32_768) -> np.ndarray:
+    """Evaluate several MOs on a grid with one AO evaluation per chunk of points.
+
+    Much faster than calling :func:`evaluate_mo_on_grid_single` per orbital, because AO
+    evaluation dominates the cost. Memory stays bounded by the chunk size.
+
+    Returns:
+        np.ndarray: float32 values with shape (P, n_mo).
+    """
+    pyscf_mol = build_pyscf_mol(mol, basis_or_mol)
+    coeff = np.asarray(mo_coeff, dtype=float)
+    if coeff.ndim == 1:
+        coeff = coeff[:, None]
+    grid_bohr = np.asarray(grid, dtype=float) * ANG_TO_BOHR
+    out = np.empty((grid_bohr.shape[0], coeff.shape[1]), dtype=np.float32)
+    kind = None
+    for start in range(0, grid_bohr.shape[0], int(chunk_points)):
+        chunk = grid_bohr[start:start + int(chunk_points)]
+        if kind is None:
+            for kind in ('GTOval_sph', 'GTOval'):
+                ao = pyscf_mol.eval_gto(kind, chunk)
+                if ao.shape[1] == coeff.shape[0]:
+                    break
+            else:
+                raise ValueError(
+                    f"AO/MO shape mismatch: mo_coeff rows={coeff.shape[0]} match neither the spherical "
+                    f"nor the cartesian AO count. Pass the original PySCF mol object used to compute "
+                    f"mo_coeff as the basis argument."
+                )
+        else:
+            ao = pyscf_mol.eval_gto(kind, chunk)
+        out[start:start + chunk.shape[0]] = ao @ coeff
     return out
 
 
