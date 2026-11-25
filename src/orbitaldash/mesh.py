@@ -156,3 +156,112 @@ def taubin_smooth(verts: np.ndarray, faces: np.ndarray, iterations: int = 3,
         v = v + lam * (mean_of_neighbours @ v - v)
         v = v + mu * (mean_of_neighbours @ v - v)
     return v.astype(np.float32)
+
+
+def unit_sphere(subdivisions: int = 2) -> tuple[np.ndarray, np.ndarray]:
+    """Icosphere of radius 1 centred at the origin, faces wound outward.
+
+    Returns:
+        (vertices (n, 3), faces (m, 3) int32); subdivision 2 gives 162 vertices.
+    """
+    t = (1.0 + 5.0 ** 0.5) / 2.0
+    verts = [np.array(v, dtype=float) for v in (
+        [-1, t, 0], [1, t, 0], [-1, -t, 0], [1, -t, 0], [0, -1, t], [0, 1, t],
+        [0, -1, -t], [0, 1, -t], [t, 0, -1], [t, 0, 1], [-t, 0, -1], [-t, 0, 1])]
+    verts = [v / np.linalg.norm(v) for v in verts]
+    faces = [(0, 11, 5), (0, 5, 1), (0, 1, 7), (0, 7, 10), (0, 10, 11), (1, 5, 9), (5, 11, 4),
+             (11, 10, 2), (10, 7, 6), (7, 1, 8), (3, 9, 4), (3, 4, 2), (3, 2, 6), (3, 6, 8),
+             (3, 8, 9), (4, 9, 5), (2, 4, 11), (6, 2, 10), (8, 6, 7), (9, 8, 1)]
+    for _ in range(int(subdivisions)):
+        midpoint: dict[tuple[int, int], int] = {}
+
+        def mid(a: int, b: int) -> int:
+            key = (min(a, b), max(a, b))
+            if key not in midpoint:
+                v = verts[a] + verts[b]
+                verts.append(v / np.linalg.norm(v))
+                midpoint[key] = len(verts) - 1
+            return midpoint[key]
+
+        new_faces = []
+        for a, b, c in faces:
+            ab, bc, ca = mid(a, b), mid(b, c), mid(c, a)
+            new_faces += [(a, ab, ca), (b, bc, ab), (c, ca, bc), (ab, bc, ca)]
+        faces = new_faces
+    return np.array(verts), np.array(faces, dtype=np.int32)
+
+
+def unit_cylinder(segments: int = 12) -> tuple[np.ndarray, np.ndarray]:
+    """Open tube of radius 1 from z = 0 to z = 1, faces wound outward (ends sit inside atoms)."""
+    ang = 2 * np.pi * np.arange(int(segments)) / int(segments)
+    ring = np.stack([np.cos(ang), np.sin(ang)], axis=1)
+    verts = np.concatenate([np.column_stack([ring, np.zeros(len(ang))]),
+                            np.column_stack([ring, np.ones(len(ang))])])
+    a = np.arange(len(ang))
+    b = (a + 1) % len(ang)
+    faces = np.concatenate([np.stack([a, b, b + len(ang)], 1), np.stack([a, b + len(ang), a + len(ang)], 1)])
+    return verts, faces.astype(np.int32)
+
+
+# Sticks per bond order: (offset, radius) in units of the single-bond radius.
+STICKS = {1: ((0.0, 1.0),), 2: ((-0.95, 0.6), (0.95, 0.6)), 3: ((-1.25, 0.5), (0.0, 0.5), (1.25, 0.5))}
+
+
+def bond_frame(p: np.ndarray, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Two unit vectors perpendicular to p->q (fixed convention, shared with the browser code)."""
+    u = (q - p) / max(float(np.linalg.norm(q - p)), 1e-12)
+    axis = np.array([1.0, 0.0, 0.0]) if abs(u[0]) <= 0.9 else np.array([0.0, 1.0, 0.0])
+    a = np.cross(u, axis)
+    a /= np.linalg.norm(a)
+    return a, np.cross(u, a)
+
+
+def molecule_meshes(coords, radii, colors, bonds, bond_radius: float, bond_colors=None,
+                    sphere=None, cylinder=None) -> dict:
+    """Ball-and-stick geometry grouped by colour.
+
+    Args:
+        coords, radii, colors: per atom (Angstrom, Angstrom, colour string).
+        bonds: (i, j, order, weight) tuples; the stick radius is scaled by the weight.
+        bond_radius: radius of a full single bond.
+        bond_colors: per-atom colours for the stick halves (default: ``colors``).
+
+    Returns:
+        ``{color: {"atoms": (verts, faces, atom_of_vertex), "bonds": (verts, faces)}}``; each bond
+        is split at its midpoint and coloured by the atom at each end.
+    """
+    sv, sf = unit_sphere() if sphere is None else sphere
+    cv, cf = unit_cylinder() if cylinder is None else cylinder
+    coords = np.asarray(coords, dtype=float)
+    bond_colors = colors if bond_colors is None else bond_colors
+    parts: dict = {}
+
+    def bucket(color: str, kind: str) -> list:
+        return parts.setdefault(color, {"atoms": [], "bonds": []})[kind]
+
+    for a, (c, r, col) in enumerate(zip(coords, radii, colors)):
+        bucket(col, "atoms").append((c + r * sv, sf, a))
+    for i, j, order, weight in bonds:
+        p, q = coords[i], coords[j]
+        e1, e2 = bond_frame(p, q)
+        mid = 0.5 * (p + q)
+        for offset, rel in STICKS[int(order)]:
+            rho = bond_radius * rel * float(weight)
+            shift = offset * bond_radius * e1
+            for start, end, col in ((p, mid, bond_colors[i]), (mid, q, bond_colors[j])):
+                s0 = start + shift
+                verts = s0 + rho * (cv[:, :1] * e1 + cv[:, 1:2] * e2) + cv[:, 2:3] * (end - start)
+                bucket(col, "bonds").append((verts, cf, -1))
+
+    out = {}
+    for col, kinds in parts.items():
+        out[col] = {}
+        for kind, pieces in kinds.items():
+            if not pieces:
+                out[col][kind] = (np.zeros((0, 3)), np.zeros((0, 3), np.int32), np.zeros(0, int))
+                continue
+            offsets = np.cumsum([0] + [len(v) for v, _, _ in pieces[:-1]])
+            out[col][kind] = (np.concatenate([v for v, _, _ in pieces]),
+                              np.concatenate([f + o for (_, f, _), o in zip(pieces, offsets)]),
+                              np.concatenate([np.full(len(v), a) for v, _, a in pieces]))
+    return out

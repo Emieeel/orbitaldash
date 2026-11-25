@@ -140,6 +140,14 @@ Notes:
 - If you provide `custom_eval` for a frame, that frame can bypass the PySCF AO evaluation path.
 - Trajectory examples: `examples/h2_dissociation_trajectory.py`, `examples/n2_dissociation_trajectory.py`, and `examples/precompute_h2_trajectory_h5.py`.
 
+### Molecule display
+
+Molecules are drawn as a shaded ball-and-stick model: balls of 0.22x the van der Waals radius and
+sticks coloured by the atom at each end, with parallel sticks for double and triple bonds. Bonds
+thin out smoothly between 1.05x and 1.35x the sum of covalent radii, so along a reaction path
+forming and breaking bonds grow and shrink instead of popping in and out (partial bonds in a
+transition state show as thinner sticks). The "Atom scale" and "Bond width" sliders set real sizes.
+
 ### Playback speed
 
 Orbitals are triangulated on the server, and for every change of orbital, isovalue, quality or

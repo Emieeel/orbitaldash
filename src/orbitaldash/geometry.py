@@ -109,6 +109,22 @@ COVALENT_RADII = {  # rough covalent radii in Angstrom (Cordero et al.)
     53: 1.39,  # I
 }
 
+VDW_RADII = {  # van der Waals radii in Angstrom (Bondi; Alvarez for Ca), for ball sizes
+    1: 1.20, 2: 1.40, 3: 1.82, 4: 1.53, 5: 1.92, 6: 1.70, 7: 1.55, 8: 1.52, 9: 1.47, 10: 1.54,
+    11: 2.27, 12: 1.73, 13: 1.84, 14: 2.10, 15: 1.80, 16: 1.80, 17: 1.75, 18: 1.88, 19: 2.75,
+    20: 2.31, 35: 1.85, 53: 1.98,
+}
+
+# Bond weights fade from 1 to 0 between these ratios d / (scale * (r_i + r_j)) ... see
+# Molecule.weighted_bonds. Partial bonds (e.g. in a transition state) are drawn thinner.
+BOND_FADE = (0.875, 1.125)
+
+
+def _smoothstep(x: float) -> float:
+    x = min(max(x, 0.0), 1.0)
+    return x * x * (3.0 - 2.0 * x)
+
+
 # Basic symbol <-> atomic number mapping (extended as needed)
 _SYMBOL_TO_Z = {
     'H': 1,
@@ -211,6 +227,31 @@ class Molecule:
                         bonds.append((i, j, order))
                     else:
                         bonds.append((i, j))
+        return bonds
+
+    def weighted_bonds(self, scale: float = 1.2, max_order: int = 3) -> List[Tuple[int, int, int, float]]:
+        """Bonds with a weight in (0, 1] that fades out smoothly with distance.
+
+        A pair counts fully up to ``BOND_FADE[0] * scale * (r_i + r_j)`` (1.05x the radius sum for
+        the default scale) and fades to zero at ``BOND_FADE[1] * scale * (r_i + r_j)`` (1.35x).
+        Drawing sticks with this weight makes bonds grow and shrink smoothly along a reaction
+        path instead of popping in and out at the cutoff of :meth:`infer_bonds`.
+
+        Returns:
+            List of (i, j, order, weight) with i < j and weight > 0.02.
+        """
+        Z = self.atomic_numbers
+        lo, hi = BOND_FADE[0] * float(scale), BOND_FADE[1] * float(scale)
+        bonds = []
+        for i in range(len(Z)):
+            for j in range(i + 1, len(Z)):
+                ri = COVALENT_RADII.get(int(Z[i]), 0.7)
+                rj = COVALENT_RADII.get(int(Z[j]), 0.7)
+                d = float(np.linalg.norm(self.coords[i] - self.coords[j]))
+                weight = _smoothstep((hi - d / (ri + rj)) / (hi - lo))
+                if weight > 0.02:
+                    order = _estimate_bond_order(int(Z[i]), int(Z[j]), d, ri, rj, max_order=int(max_order))
+                    bonds.append((i, j, order, weight))
         return bonds
 
     def to_dict(self):

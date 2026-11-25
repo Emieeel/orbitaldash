@@ -90,3 +90,35 @@ def test_taubin_smooth_regularizes_triangles_without_shrinking():
     assert sliver_fraction(smoothed) < 0.2 * sliver_fraction(verts)
     assert np.abs(np.linalg.norm(smoothed, axis=1) - radius).max() < 0.1 * spacing  # no shrinking
     assert taubin_smooth(np.zeros((0, 3)), np.zeros((0, 3), dtype=np.int32)).shape == (0, 3)
+
+
+def test_sphere_and_cylinder_templates_face_outward():
+    from orbitaldash.mesh import unit_cylinder, unit_sphere
+
+    v, f = unit_sphere()
+    assert v.shape == (162, 3) and f.shape == (320, 3)
+    np.testing.assert_allclose(np.linalg.norm(v, axis=1), 1.0)
+    assert np.all(np.einsum("ij,ij->i", _face_normals(v, f), v[f].mean(axis=1)) > 0)
+
+    v, f = unit_cylinder(12)
+    assert v.shape == (24, 3) and f.shape == (24, 3)
+    radial = v[f].mean(axis=1) * np.array([1.0, 1.0, 0.0])
+    assert np.all(np.einsum("ij,ij->i", _face_normals(v, f), radial) > 0)
+
+
+def test_molecule_meshes_balls_and_half_coloured_sticks():
+    from orbitaldash.mesh import molecule_meshes
+
+    coords = np.array([[0.0, 0.0, 0.0], [1.2, 0.0, 0.0]])
+    groups = molecule_meshes(coords, [0.4, 0.3], ["red", "grey"], [(0, 1, 2, 0.5)], bond_radius=0.1)
+    assert set(groups) == {"red", "grey"}
+    verts, faces, owner = groups["red"]["atoms"]
+    np.testing.assert_allclose(np.linalg.norm(verts - coords[0], axis=1), 0.4)
+    assert np.all(owner == 0) and faces.max() < len(verts)
+    # Double bond: two sticks per half, each half running from an atom to the midpoint.
+    sticks, _faces, _ = groups["grey"]["bonds"]
+    assert len(sticks) == 2 * 24
+    assert sticks[:, 0].min() >= 0.6 - 1e-9 and sticks[:, 0].max() <= 1.2 + 1e-9
+    # Stick radius is 0.6 (double bond) x 0.1 x weight 0.5 around axes offset by 0.95 x 0.1.
+    off_axis = np.linalg.norm(sticks[:, 1:], axis=1)
+    assert off_axis.max() == pytest.approx(0.095 + 0.03, abs=1e-6)

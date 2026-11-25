@@ -32,8 +32,8 @@ from pathlib import Path
 from scipy.ndimage import correlate1d
 
 from .caching import LRUCache
-from .geometry import standardize_geometry, ELEMENT_COLORS, COVALENT_RADII
-from .mesh import isosurface_mesh, taubin_smooth
+from .geometry import standardize_geometry, ELEMENT_COLORS, VDW_RADII
+from .mesh import STICKS, isosurface_mesh, molecule_meshes, taubin_smooth, unit_cylinder, unit_sphere
 from .orbitals import (
     OrbitalData,
     TrajectoryH5Reader,
@@ -61,8 +61,12 @@ _ORBITAL_LIGHTPOSITION = dict(x=1.2, y=1.2, z=0.8)
 _POS_COLOR = 'rgb(220, 50, 47)'
 _NEG_COLOR = 'rgb(38, 139, 210)'
 _DEFAULT_EYE = dict(x=0.9, y=0.9, z=0.6)
-# Bond line width factor per bond order: higher orders are thinner so they don't read as a slab.
-_BOND_WIDTH_SCALE = {1: 1.0, 2: 0.65, 3: 0.50}
+# Ball-and-stick model: balls of 0.22x the van der Waals radius, sticks of 0.13 A radius at the
+# default UI values (atom scale 1, bond width 10); both are real sizes, so they zoom naturally.
+_BALL_SCALE = 0.22
+_BOND_RADIUS = 0.13
+_MOLECULE_LIGHTING = dict(ambient=0.45, diffuse=0.7, specular=0.35, roughness=0.4, fresnel=0.05)
+_DEBUG_BOND_COLOR = 'lime'
 
 
 def _running_in_notebook() -> bool:
@@ -79,175 +83,78 @@ def _running_in_notebook() -> bool:
         return False
 
 
-def _atom_base_sizes(mol) -> list[float]:
-    """Atom marker sizes before the UI atom scale (nonlinear in the covalent radius)."""
-    base_sizes = []
-    for z in mol.atomic_numbers:
-        r = COVALENT_RADII.get(int(z), 0.7)
-        scale = (r ** 0.8) * 120 / 1.5
-        if z == 8:
-            scale *= 1.1
-        base_sizes.append(float(scale))
-    return base_sizes
+def _atom_radii(mol) -> list[float]:
+    """Ball radii in Angstrom (before the UI atom scale)."""
+    return [_BALL_SCALE * VDW_RADII.get(int(z), 1.8) for z in mol.atomic_numbers]
 
 
-def _atom_marker_sizes(base_sizes, atom_scale: float) -> list[float]:
-    # Rebase atom scale so that UI value 1.0 corresponds to previous 0.6
-    return [max(22.0, s * atom_scale * 0.6) for s in base_sizes]
+def _atom_colors(mol) -> list[str]:
+    return [ELEMENT_COLORS.get(int(z), '#BBBBBB') for z in mol.atomic_numbers]
 
 
-def _bond_line_width(bond_width: int, order: int, debug: bool) -> int:
-    # Map UI bond width so that UI 10 corresponds to previous visual width ~13
-    width_eff = int(round(bond_width * 1.3))
-    if debug:
-        return max(width_eff, 8)
-    return max(2, int(round(width_eff * _BOND_WIDTH_SCALE[order])))
+def _label_direction() -> np.ndarray:
+    """Labels sit just in front of each ball as seen from the default camera."""
+    eye = np.array([_DEFAULT_EYE[k] for k in 'xyz'])
+    return eye / np.linalg.norm(eye)
 
 
-def _bond_segments(mol, bond_scale: float = 1.2) -> tuple[dict[int, tuple[list, list, list]], int]:
-    """Line segments for the inferred bonds, grouped by bond order.
-
-    Bonds are shortened at each end using covalent radii so that sticks meet the spheres
-    naturally. Double and triple bonds become parallel lines.
-
-    Returns:
-        (segments, n_bonds): ``segments[order] = (x, y, z)`` lists with ``None`` separating
-        line pieces (Plotly convention), and the number of bonds.
-    """
-    coords = mol.coords
-    bonds = mol.infer_bonds(scale=float(bond_scale), with_order=True)
-    bond_xyz_by_order: dict[int, tuple[list, list, list]] = {
-        1: ([], [], []),
-        2: ([], [], []),
-        3: ([], [], []),
-    }
-    if bonds:
-        for i, j, order in bonds:
-            p1 = coords[i]
-            p2 = coords[j]
-            # Professionally trimmed sticks: shorten at each end using covalent radii
-            v = p2 - p1
-            d = float(np.linalg.norm(v))
-            if d < 1e-8:
-                continue
-            u = v / d
-            ri = COVALENT_RADII.get(int(mol.atomic_numbers[i]), 0.7)
-            rj = COVALENT_RADII.get(int(mol.atomic_numbers[j]), 0.7)
-            # Trim ends so the stick meets the spheres, but never trim so much
-            # that short bonds (e.g., N≡N) collapse into tiny dashes.
-            # Use conservative trimming so bonds remain visually connected,
-            # especially for short bonds like N2.
-            trim_i = min(d * 0.20, ri * 0.45)
-            trim_j = min(d * 0.20, rj * 0.45)
-            remaining = d - trim_i - trim_j
-            min_remaining = max(0.35 * d, 0.28)
-            if remaining < min_remaining:
-                # Scale trims down proportionally to preserve a visible segment.
-                total_trim = trim_i + trim_j
-                if total_trim > 1e-12:
-                    target_total_trim = max(0.0, d - min_remaining)
-                    f = target_total_trim / total_trim
-                    trim_i *= f
-                    trim_j *= f
-                remaining = d - trim_i - trim_j
-            q1 = p1 + u * trim_i
-            q2 = p2 - u * trim_j
-
-            # For double/triple bonds, draw multiple parallel segments.
-            # Choose a stable perpendicular direction in 3D.
-            axis = np.array([1.0, 0.0, 0.0])
-            if abs(float(np.dot(u, axis))) > 0.9:
-                axis = np.array([0.0, 1.0, 0.0])
-            perp = np.cross(u, axis)
-            perp_norm = float(np.linalg.norm(perp))
-            if perp_norm < 1e-8:
-                # Fallback in the rare case u ~ axis
-                axis = np.array([0.0, 0.0, 1.0])
-                perp = np.cross(u, axis)
-                perp_norm = float(np.linalg.norm(perp))
-            if perp_norm < 1e-8:
-                perp = np.array([0.0, 0.0, 0.0])
-            else:
-                perp = perp / perp_norm
-
-            order_i = int(max(1, min(3, int(order))))
-            # Offset between parallel lines (kept small so it reads like a bond, not a block)
-            delta = min(0.12, 0.06 * float(ri + rj),
-                        0.25 * max(remaining, 0.0))
-            if order_i == 1:
-                offsets = [0.0]
-            elif order_i == 2:
-                offsets = [-delta, +delta]
-            else:
-                offsets = [-delta, 0.0, +delta]
-
-            # Slightly shorten the "outer" lines on multi-bonds for readability.
-            extra_trim = min(0.10, 0.25 * max(remaining, 0.0))
-
-            for off in offsets:
-                shift = perp * float(off)
-                a = q1 + shift
-                b = q2 + shift
-                if order_i > 1 and abs(float(off)) > 1e-12:
-                    a = a + u * extra_trim
-                    b = b - u * extra_trim
-                bx, by, bz = bond_xyz_by_order[order_i]
-                bx += [a[0], b[0], None]
-                by += [a[1], b[1], None]
-                bz += [a[2], b[2], None]
-    return bond_xyz_by_order, len(bonds)
+def _step_colorscale(colors: list[str]) -> list:
+    """Colour scale that maps integer intensities 0..n-1 exactly onto ``colors``."""
+    if len(colors) == 1:
+        return [[0.0, colors[0]], [1.0, colors[0]]]
+    return [[k / (len(colors) - 1), c] for k, c in enumerate(colors)]
 
 
 def _molecule_traces(mol, show_labels: bool, show_bonds: bool, debug: bool = False,
-                     atom_scale: float = 1.0, bond_width: int = 6, bond_scale: float = 1.2):
-    """Create Plotly 3D traces for atoms and bonds.
+                     atom_scale: float = 1.0, bond_width: int = 10, bond_scale: float = 1.2):
+    """Shaded ball-and-stick model as one opaque Mesh3d (spheres and cylinders).
 
-    Bonds are added before atoms so they render behind spheres, improving visibility.
+    Each bond is split at its midpoint and coloured by its two atoms; double and triple bonds
+    are parallel thinner sticks, and partial bonds (see ``Molecule.weighted_bonds``) are thinner.
+    Colours come from a per-vertex index into a step colour scale, so the whole molecule is a
+    single trace (Plotly's cost per update grows with the number of traces).
 
     Args:
         mol: A :class:`~orbitaldash.geometry.Molecule` instance.
-        show_labels: Whether to draw element symbols above atoms.
+        show_labels: Whether to draw element symbols in front of the atoms.
         show_bonds: Whether to draw bonds inferred from distances.
-        debug: If True, draw bonds in lime and enforce a minimum width.
-        atom_scale: Multiplier for atom marker sizes.
-        bond_width: Base bond line width (pixels) before zoom scaling.
+        debug: If True, draw all bonds in lime.
+        atom_scale: Multiplier for the ball radii.
+        bond_width: Bond thickness in UI units (10 = 0.13 A stick radius).
 
     Returns:
-        list: Plotly traces for bonds (optional) and atoms.
+        list: The molecule Mesh3d trace and (optionally) a labels trace.
     """
-    coords = mol.coords
-    symbols = mol.symbols
-    colors = [ELEMENT_COLORS.get(z, '#BBBBBB') for z in mol.atomic_numbers]
-    atom_trace = go.Scatter3d(
-        x=coords[:, 0], y=coords[:, 1], z=coords[:, 2],
-        mode='markers+text' if show_labels else 'markers',
-        marker=dict(
-            size=_atom_marker_sizes(_atom_base_sizes(mol), atom_scale),
-            color=colors,
-            opacity=0.97,
-            line=dict(width=1.0, color='rgba(0,0,0,0.6)')
-        ),
-        name='Atoms',
-        text=symbols if show_labels else None,
-        textposition='top center',
-        hovertext=symbols,
-        hoverinfo='text'
-    )
-    if not show_bonds:
-        return [atom_trace]
-    segments, _n = _bond_segments(mol, bond_scale)
-    bond_traces = []
-    for bo in (3, 2, 1):
-        bx, by, bz = segments[bo]
-        if not bx:
-            continue
-        bond_traces.append(go.Scatter3d(
-            x=bx, y=by, z=bz, mode='lines', name='Bonds', hoverinfo='skip',
-            line=dict(color=('lime' if debug else 'rgba(70,70,70,0.85)'),
-                      width=_bond_line_width(bond_width, bo, debug)),
-        ))
-    # Draw bonds BEFORE atoms so they sit visually behind spheres
-    return bond_traces + [atom_trace]
+    radii = [r * float(atom_scale) for r in _atom_radii(mol)]
+    colors = _atom_colors(mol)
+    bonds = mol.weighted_bonds(scale=float(bond_scale)) if show_bonds else []
+    groups = molecule_meshes(mol.coords, radii, colors, bonds, _BOND_RADIUS * float(bond_width) / 10.0,
+                             bond_colors=[_DEBUG_BOND_COLOR] * len(colors) if debug else None)
+    palette = sorted(groups)
+    verts, faces, intensity, hover, offset = [], [], [], [], 0
+    for k, color in enumerate(palette):
+        for kind in ('bonds', 'atoms'):
+            v, f, owner = groups[color][kind]
+            if len(f) == 0:
+                continue
+            verts.append(v)
+            faces.append(f + offset)
+            intensity.append(np.full(len(v), float(k)))
+            hover += [mol.symbols[a] if kind == 'atoms' else 'bond' for a in owner]
+            offset += len(v)
+    verts, faces = np.concatenate(verts), np.concatenate(faces)
+    traces = [go.Mesh3d(
+        x=verts[:, 0], y=verts[:, 1], z=verts[:, 2], i=faces[:, 0], j=faces[:, 1], k=faces[:, 2],
+        intensity=np.concatenate(intensity), intensitymode='vertex', colorscale=_step_colorscale(palette),
+        cmin=0, cmax=max(1, len(palette) - 1), showscale=False, opacity=1.0, flatshading=False,
+        lighting=_MOLECULE_LIGHTING, lightposition=_ORBITAL_LIGHTPOSITION,
+        hovertext=hover, hoverinfo='text', name='Molecule',
+    )]
+    if show_labels:
+        pos = mol.coords + (np.asarray(radii)[:, None] + 0.12) * _label_direction()
+        traces.append(go.Scatter3d(x=pos[:, 0], y=pos[:, 1], z=pos[:, 2], mode='text', text=mol.symbols,
+                                   textposition='middle center', hoverinfo='skip', name='Labels'))
+    return traces
 
 
 def _orbital_meshes(V: np.ndarray, isovalue: float, origin, spacing: float):
@@ -357,37 +264,93 @@ function (__ARGS__) {
     __PRELUDE__
     const dc = window.dash_clientside;
     if (!bundleJson || !stat) { return [dc.no_update, dc.no_update]; }
-    const od = window.__orbitaldash || (window.__orbitaldash = {zoom: 1.0});
+    const od = window.__orbitaldash || (window.__orbitaldash = {});
     od.stat = stat;
     if (!od.installed) {
         __PES_SHAPES__
         od.pesShapes = pesShapes;
-        od.figure = function (f, zoom) {
-            const frame = od.bundle.frames[f], style = od.bundle.style, st = od.stat, ms = st.mesh;
-            const traces = [];
-            const bondWidth = Math.round(Math.round(style.bond_width * zoom) * 1.3);
-            ['3', '2', '1'].forEach(function (order) {
-                const seg = frame.bonds[order];
-                traces.push({
-                    type: 'scatter3d', mode: 'lines', name: 'Bonds', hoverinfo: 'skip', uid: 'bonds-' + order,
-                    x: seg ? seg[0] : [], y: seg ? seg[1] : [], z: seg ? seg[2] : [],
-                    line: {
-                        color: st.debug ? 'lime' : 'rgba(70,70,70,0.85)',
-                        width: st.debug ? Math.max(bondWidth, 8)
-                            : Math.max(2, Math.round(bondWidth * st.bond_width_scale[order]))
-                    }
+        // Shaded ball-and-stick model as one mesh trace, built from unit sphere/cylinder templates
+        // (same geometry as the server-side figure). Colours: per-vertex index into a step scale.
+        od.molecule = function (frame, style, mol, debug) {
+            const sv = mol.sphere_v, sf = mol.sphere_f, cv = mol.cylinder_v, cf = mol.cylinder_f;
+            const colorIndex = {};
+            mol.color_order.forEach(function (c, k) { colorIndex[c] = k; });
+            const xyz = frame.atoms, nat = frame.symbols.length;
+            const bonds = style.show_bonds ? frame.bonds : [];
+            let nSticks = 0;
+            bonds.forEach(function (b) { nSticks += 2 * mol.sticks[String(b[2])].length; });
+            const nv = nat * sv.length / 3 + nSticks * cv.length / 3;
+            const nf = nat * sf.length / 3 + nSticks * cf.length / 3;
+            const out = {x: new Float32Array(nv), y: new Float32Array(nv), z: new Float32Array(nv),
+                         i: new Int32Array(nf), j: new Int32Array(nf), k: new Int32Array(nf),
+                         intensity: new Float32Array(nv), hovertext: new Array(nv)};
+            let v0 = 0, f0 = 0;
+            const addFaces = function (tf) {
+                for (let n = 0; n < tf.length; n += 3) {
+                    out.i[f0] = v0 + tf[n]; out.j[f0] = v0 + tf[n + 1]; out.k[f0] = v0 + tf[n + 2]; f0++;
+                }
+            };
+            for (let a = 0; a < nat; a++) {
+                const r = frame.radii[a] * style.atom_scale, ci = colorIndex[frame.colors[a]];
+                addFaces(sf);
+                for (let n = 0; n < sv.length; n += 3) {
+                    out.x[v0] = xyz[0][a] + r * sv[n]; out.y[v0] = xyz[1][a] + r * sv[n + 1];
+                    out.z[v0] = xyz[2][a] + r * sv[n + 2]; out.intensity[v0] = ci;
+                    out.hovertext[v0] = frame.symbols[a]; v0++;
+                }
+            }
+            const bondRadius = mol.bond_radius * style.bond_width / 10.0;
+            const stick = function (p, q, rho, e1, e2, ci) {
+                addFaces(cf);
+                const d0 = q[0] - p[0], d1 = q[1] - p[1], d2 = q[2] - p[2];
+                for (let n = 0; n < cv.length; n += 3) {
+                    const a = cv[n] * rho, b = cv[n + 1] * rho, c = cv[n + 2];
+                    out.x[v0] = p[0] + a * e1[0] + b * e2[0] + c * d0;
+                    out.y[v0] = p[1] + a * e1[1] + b * e2[1] + c * d1;
+                    out.z[v0] = p[2] + a * e1[2] + b * e2[2] + c * d2;
+                    out.intensity[v0] = ci; out.hovertext[v0] = 'bond'; v0++;
+                }
+            };
+            bonds.forEach(function (bond) {
+                const i = bond[0], j = bond[1], order = bond[2], weight = bond[3];
+                const p = [xyz[0][i], xyz[1][i], xyz[2][i]], q = [xyz[0][j], xyz[1][j], xyz[2][j]];
+                // Perpendicular frame; same convention as mesh.bond_frame on the server.
+                const len = Math.hypot(q[0] - p[0], q[1] - p[1], q[2] - p[2]) || 1e-12;
+                const u = [(q[0] - p[0]) / len, (q[1] - p[1]) / len, (q[2] - p[2]) / len];
+                const ax = Math.abs(u[0]) <= 0.9 ? [1, 0, 0] : [0, 1, 0];
+                let e1 = [u[1] * ax[2] - u[2] * ax[1], u[2] * ax[0] - u[0] * ax[2], u[0] * ax[1] - u[1] * ax[0]];
+                const n1 = Math.hypot(e1[0], e1[1], e1[2]);
+                e1 = [e1[0] / n1, e1[1] / n1, e1[2] / n1];
+                const e2 = [u[1] * e1[2] - u[2] * e1[1], u[2] * e1[0] - u[0] * e1[2], u[0] * e1[1] - u[1] * e1[0]];
+                const mid = [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2, (p[2] + q[2]) / 2];
+                const ci = colorIndex[debug ? mol.debug_color : frame.colors[i]];
+                const cj = colorIndex[debug ? mol.debug_color : frame.colors[j]];
+                mol.sticks[String(order)].forEach(function (sk) {
+                    const off = sk[0] * bondRadius, rho = sk[1] * bondRadius * weight;
+                    const add = function (v) { return [v[0] + off * e1[0], v[1] + off * e1[1], v[2] + off * e1[2]]; };
+                    stick(add(p), add(mid), rho, e1, e2, ci);
+                    stick(add(mid), add(q), rho, e1, e2, cj);
                 });
             });
-            traces.push({
-                type: 'scatter3d', mode: style.show_labels ? 'markers+text' : 'markers', name: 'Atoms',
-                uid: 'atoms', x: frame.atoms[0], y: frame.atoms[1], z: frame.atoms[2],
-                marker: {
-                    size: frame.atom_base.map(function (s) { return Math.max(22, s * style.atom_scale * 0.6 * zoom); }),
-                    color: frame.colors, opacity: 0.97, line: {width: 1.0, color: 'rgba(0,0,0,0.6)'}
-                },
-                text: style.show_labels ? frame.symbols : undefined, textposition: 'top center',
-                hovertext: frame.symbols, hoverinfo: 'text'
-            });
+            const traces = [Object.assign({
+                type: 'mesh3d', uid: 'molecule', name: 'Molecule', intensitymode: 'vertex',
+                colorscale: mol.colorscale, cmin: 0, cmax: Math.max(1, mol.color_order.length - 1),
+                showscale: false, opacity: 1.0, flatshading: false, lighting: mol.lighting,
+                lightposition: mol.lightposition, hoverinfo: 'text'
+            }, out)];
+            const lx = [], ly = [], lz = [], dir = mol.label_direction;
+            for (let a = 0; a < nat; a++) {
+                const r = frame.radii[a] * style.atom_scale + 0.12;
+                lx.push(xyz[0][a] + r * dir[0]); ly.push(xyz[1][a] + r * dir[1]); lz.push(xyz[2][a] + r * dir[2]);
+            }
+            traces.push({type: 'scatter3d', mode: 'text', uid: 'labels', name: 'Labels', hoverinfo: 'skip',
+                         textposition: 'middle center', x: style.show_labels ? lx : [], y: style.show_labels ? ly : [],
+                         z: style.show_labels ? lz : [], text: style.show_labels ? frame.symbols : []});
+            return traces;
+        };
+        od.figure = function (f) {
+            const st = od.stat, ms = st.mesh;
+            const traces = od.molecule(od.bundle.frames[f], od.bundle.style, st.molecule, st.debug);
             od.meshes[f].forEach(function (m, n) {
                 traces.push(Object.assign({
                     type: 'mesh3d', name: n === 0 ? 'Orbital-' : 'Orbital+', uid: n === 0 ? 'orbital-neg' : 'orbital-pos',
@@ -402,10 +365,9 @@ function (__ARGS__) {
         // Playback draws the 3D view directly at full rate. The PES dot, frame slider and info line
         // cost about as much again, so they follow at most every 100 ms and exactly on pause.
         od.drawFrame = function (f) {
-            const zoom = od.zoom || 1.0;
-            od.drawn = {frame: f, json: od.bundleJson, zoom: zoom};
+            od.drawn = {frame: f, json: od.bundleJson};
             const gd = document.querySelector('#orbital-plot .js-plotly-plot');
-            return gd ? window.Plotly.react(gd, od.figure(f, zoom)) : null;
+            return gd ? window.Plotly.react(gd, od.figure(f)) : null;
         };
         od.syncUi = function (f) {
             const pes = document.querySelector('#pes-plot .js-plotly-plot');
@@ -486,20 +448,6 @@ function (__ARGS__) {
     const bundle = od.bundle;
     if (!bundle.frames.length) { return [dc.no_update, dc.no_update]; }
 
-    // Atoms and bonds keep their apparent size when zooming.
-    if (relayout) {
-        const cam = relayout['scene.camera'];
-        let e = (cam && cam.eye) || relayout['scene.camera.eye'];
-        if (!e && relayout['scene.camera.eye.x'] !== undefined) {
-            e = {x: relayout['scene.camera.eye.x'], y: relayout['scene.camera.eye.y'],
-                 z: relayout['scene.camera.eye.z']};
-        }
-        if (e && e.x !== undefined) {
-            const norm = Math.hypot(e.x, e.y, e.z);
-            if (norm > 0) { od.zoom = stat.base_eye_norm / norm; }
-        }
-    }
-    const zoom = od.zoom || 1.0;
     const f = Math.max(0, Math.min(frameIdx || 0, bundle.frames.length - 1));
     if (od.playing) {
         // The loop draws; a slider moved by the user makes it continue from there.
@@ -507,12 +455,11 @@ function (__ARGS__) {
         return [dc.no_update, bundle.info[f]];
     }
     const d = od.drawn;
-    if (d && d.frame === f && d.json === bundleJson && Math.abs(d.zoom - zoom) < 1e-3) {
-        // Already on screen: drawn by the playback loop, or only the camera moved.
-        return [dc.no_update, bundle.info[f]];
+    if (d && d.frame === f && d.json === bundleJson) {
+        return [dc.no_update, bundle.info[f]];  // already on screen (drawn by the playback loop)
     }
-    od.drawn = {frame: f, json: bundleJson, zoom: zoom};
-    return [od.figure(f, zoom), bundle.info[f]];
+    od.drawn = {frame: f, json: bundleJson};
+    return [od.figure(f), bundle.info[f]];
 }
 """.replace("__PES_SHAPES__", _PES_SHAPES_JS)
 
@@ -520,8 +467,8 @@ function (__ARGS__) {
 def _render_js(with_frame: bool) -> str:
     """Renderer source; without a frame slider (single geometry) the frame index is 0."""
     if with_frame:
-        return _RENDER_JS_TEMPLATE.replace("__ARGS__", "bundleJson, relayout, frameIdx, stat").replace("__PRELUDE__", "")
-    return _RENDER_JS_TEMPLATE.replace("__ARGS__", "bundleJson, relayout, stat").replace("__PRELUDE__", "const frameIdx = 0;")
+        return _RENDER_JS_TEMPLATE.replace("__ARGS__", "bundleJson, frameIdx, stat").replace("__PRELUDE__", "")
+    return _RENDER_JS_TEMPLATE.replace("__ARGS__", "bundleJson, stat").replace("__PRELUDE__", "const frameIdx = 0;")
 
 
 # Moves the PES 'current frame' shapes to the selected frame (unless playback already did).
@@ -582,8 +529,8 @@ def build_figure(mol, orbital_data=None, isovalue=None, show_labels: bool = True
         show_labels: Whether to draw element symbols above atoms.
         show_bonds: Whether to draw inferred bonds.
         debug: If True, draw bonds in a debug style.
-        atom_scale: Multiplier for atom marker sizes (further scaled by zoom).
-        bond_width: Base bond line width (further scaled by zoom).
+        atom_scale: Multiplier for the ball radii.
+        bond_width: Bond thickness in UI units (10 = 0.13 A stick radius).
         bond_scale: Distance cutoff scale for bond inference. Larger values show more/longer bonds.
         camera: Optional Plotly camera dict to apply.
 
@@ -990,15 +937,14 @@ def launch_app(geometry=None, basis: Optional[Any] = None, mo_coeff: Optional[np
         parts = _mol_parts_cache.get(key)
         if parts is None:
             m = eval_molecules[frame_idx]
-            segments, n_bonds = _bond_segments(m, bond_scale) if show_bonds else ({}, 0)
+            bonds = m.weighted_bonds(scale=float(bond_scale)) if show_bonds else []
             parts = {
                 "atoms": [m.coords[:, 0].tolist(), m.coords[:, 1].tolist(), m.coords[:, 2].tolist()],
-                "atom_base": _atom_base_sizes(m),
-                "colors": [ELEMENT_COLORS.get(z, '#BBBBBB') for z in m.atomic_numbers],
+                "radii": _atom_radii(m),
+                "colors": _atom_colors(m),
                 "symbols": list(m.symbols),
-                "bonds": {str(order): [[None if v is None else float(v) for v in axis] for axis in seg]
-                          for order, seg in segments.items() if seg[0]},
-                "n_bonds": int(n_bonds),
+                "bonds": [[int(i), int(j), int(order), round(float(w), 3)] for i, j, order, w in bonds],
+                "n_bonds": int(sum(w >= 0.5 for *_ij, w in bonds)),
             }
             _mol_parts_cache[key] = parts
         return parts
@@ -1057,7 +1003,7 @@ def launch_app(geometry=None, basis: Optional[Any] = None, mo_coeff: Optional[np
         out_frames, info = [], []
         for f in range(n_frames):
             parts = _mol_parts(f, show_bonds)
-            out_frames.append({"mesh": meshes[f], "atoms": parts["atoms"], "atom_base": parts["atom_base"],
+            out_frames.append({"mesh": meshes[f], "atoms": parts["atoms"], "radii": parts["radii"],
                                "colors": parts["colors"], "symbols": parts["symbols"], "bonds": parts["bonds"]})
             info.append(_info_text(f, idx, float(vmax[f]), spacing, smooth, n_points, parts["n_bonds"]))
         if verbose:
@@ -1067,8 +1013,8 @@ def launch_app(geometry=None, basis: Optional[Any] = None, mo_coeff: Optional[np
         return {
             "frames": out_frames,
             "info": info,
-            "style": {"show_labels": bool(show_labels), "atom_scale": float(atom_scale or 1.0),
-                      "bond_width": int(bond_width or 10)},
+            "style": {"show_labels": bool(show_labels), "show_bonds": bool(show_bonds),
+                      "atom_scale": float(atom_scale or 1.0), "bond_width": int(bond_width or 10)},
         }
 
     # Determine initial orbital index and compute HOMO/LUMO for marks
@@ -1287,15 +1233,30 @@ def launch_app(geometry=None, basis: Optional[Any] = None, mo_coeff: Optional[np
         return fig
 
     fig_height = 295 if use_minimal_ui else 620
+    molecule_palette = sorted({c for m in eval_molecules for c in _atom_colors(m)}
+                              | ({_DEBUG_BOND_COLOR} if debug else set()))
     # Constant parts of the 3D view, sent to the browser once.
     viewer_static = {
         "layout": build_figure(mol, show_labels=False, show_bonds=False, camera=default_camera,
                                scene_ranges=scene_ranges, height=fig_height).layout.to_plotly_json(),
-        "base_eye_norm": float(np.sqrt(sum(v * v for v in _DEFAULT_EYE.values()))),
         "debug": bool(debug),
         "mesh": {"opacity": _ORBITAL_OPACITY, "lighting": _ORBITAL_LIGHTING,
                  "lightposition": _ORBITAL_LIGHTPOSITION, "pos_color": _POS_COLOR, "neg_color": _NEG_COLOR},
-        "bond_width_scale": {str(k): v for k, v in _BOND_WIDTH_SCALE.items()},
+        "molecule": {
+            "sphere_v": np.round(unit_sphere()[0], 6).ravel().tolist(),
+            "sphere_f": unit_sphere()[1].ravel().tolist(),
+            "cylinder_v": np.round(unit_cylinder()[0], 6).ravel().tolist(),
+            "cylinder_f": unit_cylinder()[1].ravel().tolist(),
+            "sticks": {str(k): [list(t) for t in v] for k, v in STICKS.items()},
+            "bond_radius": _BOND_RADIUS,
+            "lighting": _MOLECULE_LIGHTING,
+            "lightposition": _ORBITAL_LIGHTPOSITION,
+            # Every colour that occurs in any frame; vertex intensities index into this list.
+            "color_order": molecule_palette,
+            "colorscale": _step_colorscale(molecule_palette),
+            "debug_color": _DEBUG_BOND_COLOR,
+            "label_direction": _label_direction().tolist(),
+        },
     }
     # HOMO/LUMO/active marks of the orbital slider for each frame (switched clientside).
     marks_per_frame = []
@@ -1514,8 +1475,8 @@ def launch_app(geometry=None, basis: Optional[Any] = None, mo_coeff: Optional[np
         # One JSON string: much cheaper for Dash to send than a nested dict, parsed once in the browser.
         return json.dumps(bundle, separators=(',', ':'))
 
-    # Browser: draw the selected frame from the bundle; also rescales atoms and bonds on zoom.
-    render_inputs = [Input('frame-bundle', 'data'), Input('orbital-plot', 'relayoutData')]
+    # Browser: draw the selected frame from the bundle.
+    render_inputs = [Input('frame-bundle', 'data')]
     if trajectory_mode:
         render_inputs.append(Input('frame-idx', 'value'))
     app.clientside_callback(
