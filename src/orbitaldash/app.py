@@ -348,26 +348,106 @@ function (__ARGS__) {
                          z: style.show_labels ? lz : [], text: style.show_labels ? frame.symbols : []});
             return traces;
         };
+        // The 3D view as shown right now, also in the middle of a drag (null before the first plot).
+        od.view = function () {
+            const gd = document.querySelector('#orbital-plot .js-plotly-plot');
+            const scene = gd && gd._fullLayout && gd._fullLayout.scene;
+            if (!scene || !scene._scene || !scene._scene.getCamera) { return null; }
+            return {scene: scene, camera: scene._scene.getCamera()};
+        };
+        od.opacityNow = function () {
+            return od.opacity == null ? od.stat.mesh.opacity : od.opacity;
+        };
+        // Plotly blends transparent triangles in array order, so where a lobe's front faces come
+        // before its back faces the surface shows a patchwork of triangles. Drawing the triangles
+        // farthest from the eye first gives clean transparency. Coordinates as in Plotly's scene:
+        // (x - axis middle) * aspectratio / axis length, in which camera eye and center are given.
+        od.backToFront = function (m, view) {
+            const fl = view.scene, cam = view.camera, keys = ['x', 'y', 'z'];
+            const scale = [], mid = [], eye = [], center = [];
+            keys.forEach(function (k) {
+                const r = fl[k + 'axis'].range;
+                scale.push(fl.aspectratio[k] / (r[1] - r[0]));
+                mid.push(0.5 * (r[0] + r[1]));
+                eye.push(cam.eye[k]);
+                center.push(cam.center[k]);
+            });
+            const ortho = cam.projection && cam.projection.type === 'orthographic';
+            const nf = m.i.length, depth = new Float64Array(nf), order = new Uint32Array(nf);
+            for (let f = 0; f < nf; f++) {
+                let d = 0;
+                for (let a = 0; a < 3; a++) {
+                    const p = m[keys[a]];
+                    const s = ((p[m.i[f]] + p[m.j[f]] + p[m.k[f]]) / 3 - mid[a]) * scale[a];
+                    // perspective: squared distance to the eye; orthographic: distance along the view
+                    d += ortho ? -(s - center[a]) * (eye[a] - center[a]) : (s - eye[a]) * (s - eye[a]);
+                }
+                depth[f] = d;
+                order[f] = f;
+            }
+            order.sort(function (a, b) { return depth[b] - depth[a]; });
+            const i = new Int32Array(nf), j = new Int32Array(nf), k = new Int32Array(nf);
+            for (let n = 0; n < nf; n++) {
+                const f = order[n];
+                i[n] = m.i[f]; j[n] = m.j[f]; k[n] = m.k[f];
+            }
+            return Object.assign({}, m, {i: i, j: j, k: k});
+        };
         od.figure = function (f) {
-            const st = od.stat, ms = st.mesh;
+            const st = od.stat, ms = st.mesh, view = od.view(), opacity = od.opacityNow();
             const traces = od.molecule(od.bundle.frames[f], od.bundle.style, st.molecule, st.debug);
             od.meshes[f].forEach(function (m, n) {
                 traces.push(Object.assign({
                     type: 'mesh3d', name: n === 0 ? 'Orbital-' : 'Orbital+', uid: n === 0 ? 'orbital-neg' : 'orbital-pos',
-                    color: n === 0 ? ms.neg_color : ms.pos_color, opacity: ms.opacity,
+                    color: n === 0 ? ms.neg_color : ms.pos_color, opacity: opacity,
                     lighting: ms.lighting, lightposition: ms.lightposition,
                     flatshading: false, hoverinfo: 'skip', showscale: false
-                }, m));
+                }, (view && opacity < 1) ? od.backToFront(m, view) : m));
             });
+            // Pass the camera on screen, so a redraw never moves the view. Leaving that to Plotly's
+            // uirevision lost the view on the first Play after rotating, and part of a wheel zoom.
+            let layout = st.layout;
+            if (view) {
+                layout = Object.assign({}, st.layout, {scene: Object.assign({}, st.layout.scene, {camera: view.camera})});
+            }
             // Stable uids let Plotly update its WebGL objects instead of rebuilding them.
-            return {data: traces, layout: st.layout};
+            return {data: traces, layout: layout};
         };
         // Playback draws the 3D view directly at full rate. The PES dot, frame slider and info line
         // cost about as much again, so they follow at most every 100 ms and exactly on pause.
         od.drawFrame = function (f) {
-            od.drawn = {frame: f, json: od.bundleJson};
+            od.drawn = {frame: f, json: od.bundleJson, opacity: od.opacityNow()};
             const gd = document.querySelector('#orbital-plot .js-plotly-plot');
             return gd ? window.Plotly.react(gd, od.figure(f)) : null;
+        };
+        // Rotating or zooming changes which triangles are in front: redraw the current frame with
+        // a fresh back-to-front order, at most every 60 ms during a drag and once when it ends.
+        od.resort = function () {
+            if (od.playing || od.resortPending || !od.drawn || !od.bundle || od.opacityNow() >= 1) { return; }
+            od.resortPending = true;
+            const wait = Math.max(0, 60 - (performance.now() - (od.lastResort || 0)));
+            setTimeout(function () {
+                requestAnimationFrame(function () {
+                    od.resortPending = false;
+                    if (od.playing || !od.drawn) { return; }
+                    od.lastResort = performance.now();
+                    od.drawFrame(od.drawn.frame);
+                });
+            }, wait);
+        };
+        od.hookView = function (attempt) {
+            const gd = document.querySelector('#orbital-plot .js-plotly-plot');
+            if (gd && gd.__orbitaldashHooked) { return; }
+            if (!gd || !gd.on || !od.view()) {
+                if ((attempt || 0) < 50) { setTimeout(function () { od.hookView((attempt || 0) + 1); }, 200); }
+                return;
+            }
+            gd.__orbitaldashHooked = true;
+            gd.on('plotly_relayouting', od.resort);
+            gd.on('plotly_relayout', function (ev) {
+                if (ev && Object.keys(ev).some(function (key) { return key.indexOf('scene.camera') === 0; })) { od.resort(); }
+            });
+            od.resort();  // the first plot was drawn before the view existed, so unsorted
         };
         od.syncUi = function (f) {
             const pes = document.querySelector('#pes-plot .js-plotly-plot');
@@ -447,6 +527,8 @@ function (__ARGS__) {
     }
     const bundle = od.bundle;
     if (!bundle.frames.length) { return [dc.no_update, dc.no_update]; }
+    if (opacity != null) { od.opacity = Number(opacity); }
+    od.hookView();
 
     const f = Math.max(0, Math.min(frameIdx || 0, bundle.frames.length - 1));
     if (od.playing) {
@@ -455,20 +537,32 @@ function (__ARGS__) {
         return [dc.no_update, bundle.info[f]];
     }
     const d = od.drawn;
-    if (d && d.frame === f && d.json === bundleJson) {
+    if (d && d.frame === f && d.json === bundleJson && d.opacity === od.opacityNow()) {
         return [dc.no_update, bundle.info[f]];  // already on screen (drawn by the playback loop)
     }
-    od.drawn = {frame: f, json: bundleJson};
+    od.drawn = {frame: f, json: bundleJson, opacity: od.opacityNow()};
     return [od.figure(f), bundle.info[f]];
 }
 """.replace("__PES_SHAPES__", _PES_SHAPES_JS)
 
 
-def _render_js(with_frame: bool) -> str:
-    """Renderer source; without a frame slider (single geometry) the frame index is 0."""
+def _render_js(with_frame: bool, with_opacity: bool = False) -> str:
+    """Renderer source; arguments follow the callback inputs.
+
+    Without a frame slider (single geometry) the frame index is 0; without an opacity slider
+    (minimal UI) the default orbital opacity is used.
+    """
+    args, prelude = ["bundleJson"], []
     if with_frame:
-        return _RENDER_JS_TEMPLATE.replace("__ARGS__", "bundleJson, frameIdx, stat").replace("__PRELUDE__", "")
-    return _RENDER_JS_TEMPLATE.replace("__ARGS__", "bundleJson, stat").replace("__PRELUDE__", "const frameIdx = 0;")
+        args.append("frameIdx")
+    else:
+        prelude.append("const frameIdx = 0;")
+    if with_opacity:
+        args.append("opacity")
+    else:
+        prelude.append("const opacity = null;")
+    args.append("stat")
+    return _RENDER_JS_TEMPLATE.replace("__ARGS__", ", ".join(args)).replace("__PRELUDE__", " ".join(prelude))
 
 
 # Moves the PES 'current frame' shapes to the selected frame (unless playback already did).
@@ -1443,6 +1537,12 @@ def launch_app(geometry=None, basis: Optional[Any] = None, mo_coeff: Optional[np
                             html.Label('Bond width'),
                             dcc.Slider(id='bond-width', min=2, max=18, step=1, value=10, vertical=True,
                                        marks={2: '2', 6: '6', 10: '10', 14: '14', 18: '18'}, tooltip={'always_visible': False, 'placement': 'left'})
+                        ], style={'padding': '0 0.5em'}),
+                        html.Div([
+                            html.Label('Opacity'),
+                            dcc.Slider(id='orbital-opacity', min=0.1, max=1.0, step=0.05, value=_ORBITAL_OPACITY,
+                                       vertical=True, marks={0.1: '0.1', _ORBITAL_OPACITY: str(_ORBITAL_OPACITY), 1.0: '1'},
+                                       tooltip={'always_visible': False, 'placement': 'left'})
                         ], style={'padding': '0 0.5em'})
                     ], style={'display': 'flex', 'flexDirection': 'row', 'height': f'{fig_height - 220}px', 'marginTop': '0.35em'})
                 ], style={'width': '500px', 'paddingLeft': '0.4em'})
@@ -1479,8 +1579,10 @@ def launch_app(geometry=None, basis: Optional[Any] = None, mo_coeff: Optional[np
     render_inputs = [Input('frame-bundle', 'data')]
     if trajectory_mode:
         render_inputs.append(Input('frame-idx', 'value'))
+    if not use_minimal_ui:
+        render_inputs.append(Input('orbital-opacity', 'value'))  # clientside only: no new bundle
     app.clientside_callback(
-        _render_js(with_frame=trajectory_mode),
+        _render_js(with_frame=trajectory_mode, with_opacity=not use_minimal_ui),
         Output('orbital-plot', 'figure'),
         Output('orbital-info', 'children'),
         *render_inputs,

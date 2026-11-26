@@ -148,6 +148,15 @@ thin out smoothly between 1.05x and 1.35x the sum of covalent radii, so along a 
 forming and breaking bonds grow and shrink instead of popping in and out (partial bonds in a
 transition state show as thinner sticks). The "Atom scale" and "Bond width" sliders set real sizes.
 
+### Orbital surfaces and camera
+
+Orbital lobes are transparent by default (Opacity slider, 0.55; 1 makes them opaque). Plotly
+blends transparent triangles in the order they are stored, which shows up as a patchwork of
+triangles wherever a lobe's back faces are drawn after its front faces. The viewer therefore sorts
+each lobe's triangles from far to near for the current camera: on every playback frame, while
+rotating or zooming (at most every 60 ms), and when the gesture ends. Every redraw also passes the
+camera currently on screen, so playing, scrubbing or switching orbitals never moves the view.
+
 ### Playback speed
 
 Orbitals are triangulated on the server, and for every change of orbital, isovalue, quality or
