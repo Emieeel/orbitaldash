@@ -2,6 +2,7 @@
 
 This example uses a lightweight toy orbital model (no PySCF needed) and
 shows how to run trajectory mode with automatic HDF5 precompute cache.
+Each frame gives its energies in ``metadata["pes"]`` (one curve per label).
 """
 
 from __future__ import annotations
@@ -49,7 +50,7 @@ def build_trajectory(n_frames: int = 11):
                 "mo_occ": np.array([2.0, 0.0], dtype=float),
                 "metadata": {
                     "reaction_coordinate": float(r),
-                    "energy": morse_like_energy(float(r)),
+                    "pes": {"Morse model": morse_like_energy(float(r))},
                     "label": f"r = {r:.2f} A",
                     "frame": i,
                 },

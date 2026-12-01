@@ -2,6 +2,12 @@
 
 A lightweight Python package providing a Dash + Plotly browser interface to explore molecular orbitals as isosurfaces.
 
+![A pi* orbital of biphenyl following one phenyl ring as it twists from 0 to 180 degrees and back](docs/biphenyl_torsion.gif)
+
+*A pi\* orbital (ROSE IBO) of biphenyl along a ring-torsion scan, followed frame to frame and drawn
+with `orbitaldash.export`. Made by `examples/biphenyl_torsion_gif.py` from the orbitals in
+`examples/data/`.*
+
 ## Features
 
 - Supply your own geometry (atomic numbers + coordinates), basis specification, and MO coefficients
@@ -162,7 +168,9 @@ Notes:
   The cache stores only the orbitals the UI can show (`max_orbitals`), as float16.
 - `mode="lazy"` evaluates each requested frame/orbital on demand.
 - If you provide `custom_eval` for a frame, that frame can bypass the PySCF AO evaluation path.
-- Trajectory examples: `examples/h2_dissociation_trajectory.py`, `examples/n2_dissociation_trajectory.py`, and `examples/precompute_h2_trajectory_h5.py`.
+- Trajectory examples: `examples/h2_dissociation_trajectory.py`, `examples/n2_dissociation_trajectory.py`,
+  `examples/precompute_h2_trajectory_h5.py`, and `examples/biphenyl_torsion_gif.py` (stored orbitals,
+  `--view` opens the viewer).
 
 ### Molecule display
 

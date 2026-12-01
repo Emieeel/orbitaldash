@@ -13,7 +13,6 @@ Notes:
 Requires: pyscf
 
 Run:
-  source /home/emielkoridon/pip_environments/dftqml/bin/activate
   python examples/n2.py
 """
 

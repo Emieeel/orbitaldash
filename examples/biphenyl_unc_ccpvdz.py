@@ -21,7 +21,8 @@ BOHR_TO_ANG = 0.529177210903  # exact conversion
 
 
 def biphenyl_geometry() -> tuple[list[str], np.ndarray]:
-    # Biphenyl geometry (C12H10), Angstrom. See e.g. PubChem CID 7095.
+    # Biphenyl geometry (C12H10), Angstrom, rings twisted by 45 degrees. See e.g. PubChem CID 7095.
+    # For the full torsion scan (0..180 degrees), see biphenyl_torsion_gif.py.
     symbols = [
         'H', 'H', 'H', 'C', 'H', 'H', 'H', 'C',
         'C', 'C', 'C', 'C', 'C', 'C', 'C', 'C',
@@ -72,9 +73,7 @@ def main():
         pmol.build(0, 0)
 
     # Run SCF on the uncontracted basis
-    mf = scf.RHF(pmol)
-    mf.chkfile = f'biphenyl.chk'
-    mf.run()
+    mf = scf.RHF(pmol).run()
     mo_coeff = mf.mo_coeff
     mo_energy = mf.mo_energy
     mo_occ = mf.mo_occ
