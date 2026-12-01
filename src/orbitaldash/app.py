@@ -633,6 +633,14 @@ def build_figure(mol, orbital_data=None, isovalue=None, show_labels: bool = True
         aspectmode='data',
         dragmode='orbit'
     )
+    if scene_ranges is not None:
+        # With fixed ranges, aspectmode='data' would scale each axis by the traces' bounding box
+        # instead of the range, so 1 A differs per axis and the molecule looks squashed.
+        # Size the axes by their ranges, normalised like Plotly's 'data' mode (geometric mean 1).
+        lengths = np.array([scene_ranges[k][1] - scene_ranges[k][0] for k in ('x', 'y', 'z')])
+        ratio = lengths / np.prod(lengths) ** (1.0 / 3.0)
+        scene_cfg['aspectmode'] = 'manual'
+        scene_cfg['aspectratio'] = dict(x=float(ratio[0]), y=float(ratio[1]), z=float(ratio[2]))
     # Apply camera: preserve user camera when provided; otherwise use a sensible default at initialization
     if camera is not None:
         scene_cfg['camera'] = camera
