@@ -32,6 +32,7 @@ from pathlib import Path
 from scipy.ndimage import correlate1d
 
 from .caching import LRUCache
+from .style import _BALL_SCALE, _BOND_RADIUS, _NEG_COLOR, _POS_COLOR, _atom_colors, _atom_radii, _orbital_meshes
 from .geometry import standardize_geometry, ELEMENT_COLORS, VDW_RADII
 from .mesh import STICKS, isosurface_mesh, molecule_meshes, taubin_smooth, unit_cylinder, unit_sphere
 from .orbitals import (
@@ -58,13 +59,7 @@ logger = logging.getLogger(__name__)
 _ORBITAL_OPACITY = 0.55
 _ORBITAL_LIGHTING = dict(ambient=0.25, diffuse=0.85, specular=0.35, roughness=0.25, fresnel=0.15)
 _ORBITAL_LIGHTPOSITION = dict(x=1.2, y=1.2, z=0.8)
-_POS_COLOR = 'rgb(220, 50, 47)'
-_NEG_COLOR = 'rgb(38, 139, 210)'
 _DEFAULT_EYE = dict(x=0.9, y=0.9, z=0.6)
-# Ball-and-stick model: balls of 0.22x the van der Waals radius, sticks of 0.13 A radius at the
-# default UI values (atom scale 1, bond width 10); both are real sizes, so they zoom naturally.
-_BALL_SCALE = 0.22
-_BOND_RADIUS = 0.13
 _MOLECULE_LIGHTING = dict(ambient=0.45, diffuse=0.7, specular=0.35, roughness=0.4, fresnel=0.05)
 _DEBUG_BOND_COLOR = 'lime'
 
@@ -81,15 +76,6 @@ def _running_in_notebook() -> bool:
         return bool(getattr(ip, 'config', {}).get('IPKernelApp'))
     except Exception:
         return False
-
-
-def _atom_radii(mol) -> list[float]:
-    """Ball radii in Angstrom (before the UI atom scale)."""
-    return [_BALL_SCALE * VDW_RADII.get(int(z), 1.8) for z in mol.atomic_numbers]
-
-
-def _atom_colors(mol) -> list[str]:
-    return [ELEMENT_COLORS.get(int(z), '#BBBBBB') for z in mol.atomic_numbers]
 
 
 def _label_direction() -> np.ndarray:
@@ -155,18 +141,6 @@ def _molecule_traces(mol, show_labels: bool, show_bonds: bool, debug: bool = Fal
         traces.append(go.Scatter3d(x=pos[:, 0], y=pos[:, 1], z=pos[:, 2], mode='text', text=mol.symbols,
                                    textposition='middle center', hoverinfo='skip', name='Labels'))
     return traces
-
-
-def _orbital_meshes(V: np.ndarray, isovalue: float, origin, spacing: float):
-    """Triangle meshes of the negative and positive lobes, as ((verts, faces), (verts, faces)).
-
-    Vertices are lightly smoothed so Plotly's shading shows no facets.
-    """
-    out = []
-    for field in (-V, V):
-        verts, faces = isosurface_mesh(field, float(isovalue), origin, spacing)
-        out.append((taubin_smooth(verts, faces), faces))
-    return out[0], out[1]
 
 
 def _mesh3d_trace(verts: np.ndarray, faces: np.ndarray, color: str, name: str):

@@ -70,6 +70,30 @@ launch_app(geometry=geometry, basis='custom', mo_coeff=mo_coeff, custom_eval=cus
 
 See `examples/custom_eval_demo.py` for a complete runnable script. Even though PySCF is now a standard dependency, providing `custom_eval` bypasses the PySCF AO/MO evaluation path.
 
+## Images for papers (PDF, SVG, PNG)
+
+`orbitaldash.export` writes the same ball-and-stick model and orbital lobes to an image file,
+without a browser (Plotly's own export needs Kaleido and a headless Chrome). The triangles are
+projected, shaded and painted back to front with matplotlib, so a `.pdf` or `.svg` is a vector
+file that drops straight into LaTeX; `.png` works too.
+
+```python
+from orbitaldash.export import auto_view, export_orbitals
+
+# mol is a PySCF Mole (it also gives the basis); one file per orbital, all with one camera.
+view = export_orbitals("mo_{index}.pdf", mol, mf.mo_coeff, [14, 15], isovalue=0.04)
+```
+
+- `isovalue` is absolute, in atomic units (the default 0.04 matches Jmol's `mo cutoff`).
+- `auto_view(mols, elev=..., azim=...)` frames one molecule, or every frame of a trajectory at one
+  scale; `auto_view(mol, eye=[x, y, z], up=[0, 0, 1])` looks from a given direction. Pass the
+  returned view to later calls so that images line up.
+- Opaque lobes (default) are shaded smoothly; `opacity < 1` blends every triangle back to front so
+  the atoms show through. `rasterize=True` embeds a bitmap of `dpi` instead of vector triangles,
+  for small files.
+- `export_image(path, mol, orbital_data, isovalue)` and `draw_scene(ax, ...)` (draw into your own
+  matplotlib axes) are the lower-level calls.
+
 ## Trajectory Mode
 
 Use trajectory mode when you want to browse multiple geometries/frames (for example, along a bond scan or reaction path).
