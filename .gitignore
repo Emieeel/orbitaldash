@@ -38,7 +38,6 @@ Thumbs.db
 
 # Project-specific
 OLD/
-.github/
 
 # PySCF / computational artifacts
 *.chk
